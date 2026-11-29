@@ -54,8 +54,8 @@ jobs:
           python3 -m py_compile scripts/patch_melonx_2_7_diagnostics.py
           python3 scripts/patch_melonx_2_7_diagnostics.py
           grep -q 'MinimumWorkerCacheBudget = 64L \* 1024 \* 1024;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
-          grep -q 'RecycleBudgetMultiplierNumerator = 3;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
-          grep -q 'RecycleBudgetMultiplierDenominator = 2;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'RecycleBudgetMultiplierNumerator = 7;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'RecycleBudgetMultiplierDenominator = 4;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'MaxSkippedDrawMs = 250;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'SkippedTooLongWaitMs = 300;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
@@ -70,6 +70,9 @@ jobs:
           grep -q 'pipeline warm-up scan shader=' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'preferredIndex + offset' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'all-shards-busy-uncached=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'worker cache fallback count=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'worker cache uncached fallback count=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'PipelineDemandWorkerCount = 3;' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q 'index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q 'MARKETING_VERSION = 2.7;' "$XCODE_PROJECT/project.pbxproj"
           grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.stossy11.MeloNX.Experimental;' "$XCODE_PROJECT/project.pbxproj"
