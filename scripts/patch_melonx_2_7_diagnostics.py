@@ -1255,3 +1255,62 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "_workerC
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "_uncachedWorkerCacheFallbackCount")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "all-shards-busy-uncached=")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal")
+
+# Patch 21: preserve a little more useful worker-cache history before recycling.
+# The 1.5x window recycled caches as soon as they crossed 96 MiB (64 MiB budget),
+# often discarding useful state during a single play session. A bounded 1.75x
+# window allows snapshots up to 112 MiB and recycles only beyond that point.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "        private const int RecycleBudgetMultiplierNumerator = 3;\\n"
+    "        private const int RecycleBudgetMultiplierDenominator = 2;",
+    "        private const int RecycleBudgetMultiplierNumerator = 7;\\n"
+    "        private const int RecycleBudgetMultiplierDenominator = 4;"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "                $\\"over its {FormatSize(state.Budget)} budget.\\");",
+    "                $\\"over its {FormatSize(state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)} persistence window.\\");"
+)
+
+# Emit cache-shard fallback telemetry when it happens, not only during final save.
+# A running gameplay log can now prove whether preferred-shard contention is real.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "                    if (offset != 0)\\n"
+    "                    {\\n"
+    "                        Interlocked.Increment(ref _workerCacheFallbackCount);\\n"
+    "                    }",
+    "                    if (offset != 0)\\n"
+    "                    {\\n"
+    "                        long fallbackCount = Interlocked.Increment(ref _workerCacheFallbackCount);\\n"
+    "                        if ((fallbackCount & 15) == 1)\\n"
+    "                        {\\n"
+    "                            Logger.Notice.PrintMsg(LogClass.Gpu, $\\"DIAGNOSTICS: worker cache fallback count={fallbackCount}, preferred-shard-busy; used shard {index} instead.\\");\\n"
+    "                        }\\n"
+    "                    }"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "            Interlocked.Increment(ref _uncachedWorkerCacheFallbackCount);\\n"
+    "            action(default);",
+    "            long uncachedFallbackCount = Interlocked.Increment(ref _uncachedWorkerCacheFallbackCount);\\n"
+    "            if ((uncachedFallbackCount & 15) == 1)\\n"
+    "            {\\n"
+    "                Logger.Notice.PrintMsg(LogClass.Gpu, $\\"DIAGNOSTICS: worker cache uncached fallback count={uncachedFallbackCount}; all shards busy.\\");\\n"
+    "            }\\n"
+    "            action(default);"
+)
+
+# Patch 22: add one more demand-only pipeline worker. These workers only dequeue
+# demanded work; they never consume speculative jobs. Keep the general worker and
+# shader compilation worker counts unchanged to limit additional CPU contention.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "        private const int PipelineDemandWorkerCount = 2;",
+    "        private const int PipelineDemandWorkerCount = 3;"
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierNumerator = 7;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "worker cache fallback count=")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "worker cache uncached fallback count=")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "PipelineDemandWorkerCount = 3;")
