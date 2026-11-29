@@ -869,7 +869,7 @@ replace_once(
     "            if (examined != 0)\n"
     "            {\n"
     "                Logger.Notice.PrintMsg(LogClass.Gpu,\n"
-    "                    $\"DIAGNOSTICS: pipeline warm-up scan shader={_pipelineCacheKey:X8}, manifest={recorded.Length}, examined={examined}, queued={queued}, baseline-skip={skippedBaseline}, incompatible-skip={skippedIncompatible}, already-present-or-rejected={rejectedOrAlreadyQueued}, global-budget-remaining={Math.Max(0, Volatile.Read(ref _remainingRecordedPipelineWarmups))}.\");\n"
+    "                    $\"DIAGNOSTICS: pipeline warm-up scan shader={_pipelineCacheKey:X8}, manifest={recorded.Length}, examined={examined}, queued={queued}, baseline-skip={skippedBaseline}, incompatible-skip={skippedIncompatible}, already-present-or-rejected={rejectedOrAlreadyQueued}, global-budget-remaining={Math.Max(0, Interlocked.CompareExchange(ref _remainingRecordedPipelineWarmups, 0, 0))}.\");\n"
     "            }\n"
     "        }\n\n"
     "        private bool QueueCapturedPipeline(PipelineState state, RenderPass renderPass, PipelineUid key)\n"
