@@ -488,7 +488,7 @@ replace_once(
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
     'Name = $"Vulkan {name} Demand Compile {index}",\n                        Priority = ThreadPriority.Normal,',
-    'Name = $"Vulkan {name} Demand Compile {index}",\n                        Priority = ThreadPriority.AboveNormal,'
+    'Name = $"Vulkan {name} Demand Compile {index}",\n                        Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,'
 )
 
 # Patch 16: keep speculative pipeline compilation below gameplay-demand work.
@@ -1249,13 +1249,6 @@ replace_once(
 # Patch 20: keep one urgent lane at AboveNormal and the second at Normal.
 # Both lanes remain demand-only; the lower-priority lane adds throughput without
 # allowing two permanently elevated-priority workers to compete with gameplay.
-replace_once(
-    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
-    'Name = $"Vulkan {name} Demand Compile {index}",\n                        Priority = ThreadPriority.AboveNormal,',
-    'Name = $"Vulkan {name} Demand Compile {index}",\n'
-    '                        Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,'
-)
-
 # Verify the additional cache-routing and demand-priority optimizations landed.
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "preferredIndex + offset")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "_workerCacheFallbackCount")
