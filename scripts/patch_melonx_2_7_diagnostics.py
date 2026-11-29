@@ -1262,43 +1262,43 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
 # window allows snapshots up to 112 MiB and recycles only beyond that point.
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
-    "        private const int RecycleBudgetMultiplierNumerator = 3;\\n"
+    "        private const int RecycleBudgetMultiplierNumerator = 3;\n"
     "        private const int RecycleBudgetMultiplierDenominator = 2;",
-    "        private const int RecycleBudgetMultiplierNumerator = 7;\\n"
+    "        private const int RecycleBudgetMultiplierNumerator = 7;\n"
     "        private const int RecycleBudgetMultiplierDenominator = 4;"
 )
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
-    "                $\\"over its {FormatSize(state.Budget)} budget.\\");",
-    "                $\\"over its {FormatSize(state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)} persistence window.\\");"
+    "                $\"over its {FormatSize(state.Budget)} budget.\");",
+    "                $\"over its {FormatSize(state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)} persistence window.\");"
 )
 
 # Emit cache-shard fallback telemetry when it happens, not only during final save.
 # A running gameplay log can now prove whether preferred-shard contention is real.
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
-    "                    if (offset != 0)\\n"
-    "                    {\\n"
-    "                        Interlocked.Increment(ref _workerCacheFallbackCount);\\n"
+    "                    if (offset != 0)\n"
+    "                    {\n"
+    "                        Interlocked.Increment(ref _workerCacheFallbackCount);\n"
     "                    }",
-    "                    if (offset != 0)\\n"
-    "                    {\\n"
-    "                        long fallbackCount = Interlocked.Increment(ref _workerCacheFallbackCount);\\n"
-    "                        if ((fallbackCount & 15) == 1)\\n"
-    "                        {\\n"
-    "                            Logger.Notice.PrintMsg(LogClass.Gpu, $\\"DIAGNOSTICS: worker cache fallback count={fallbackCount}, preferred-shard-busy; used shard {index} instead.\\");\\n"
-    "                        }\\n"
+    "                    if (offset != 0)\n"
+    "                    {\n"
+    "                        long fallbackCount = Interlocked.Increment(ref _workerCacheFallbackCount);\n"
+    "                        if ((fallbackCount & 15) == 1)\n"
+    "                        {\n"
+    "                            Logger.Notice.PrintMsg(LogClass.Gpu, $\"DIAGNOSTICS: worker cache fallback count={fallbackCount}, preferred-shard-busy; used shard {index} instead.\");\n"
+    "                        }\n"
     "                    }"
 )
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
-    "            Interlocked.Increment(ref _uncachedWorkerCacheFallbackCount);\\n"
+    "            Interlocked.Increment(ref _uncachedWorkerCacheFallbackCount);\n"
     "            action(default);",
-    "            long uncachedFallbackCount = Interlocked.Increment(ref _uncachedWorkerCacheFallbackCount);\\n"
-    "            if ((uncachedFallbackCount & 15) == 1)\\n"
-    "            {\\n"
-    "                Logger.Notice.PrintMsg(LogClass.Gpu, $\\"DIAGNOSTICS: worker cache uncached fallback count={uncachedFallbackCount}; all shards busy.\\");\\n"
-    "            }\\n"
+    "            long uncachedFallbackCount = Interlocked.Increment(ref _uncachedWorkerCacheFallbackCount);\n"
+    "            if ((uncachedFallbackCount & 15) == 1)\n"
+    "            {\n"
+    "                Logger.Notice.PrintMsg(LogClass.Gpu, $\"DIAGNOSTICS: worker cache uncached fallback count={uncachedFallbackCount}; all shards busy.\");\n"
+    "            }\n"
     "            action(default);"
 )
 
