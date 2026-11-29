@@ -1166,3 +1166,99 @@ replace_once(
     "                    Interlocked.Increment(ref _remainingRecordedPipelineWarmups);\n"
     "                    ReleaseRecordedPipelineWarmupForShader();"
 )
+
+
+# Patch 19: reduce cache-shard contention without blocking compilation workers.
+# Keep the stable shader-to-cache mapping as the first choice. If that shard is
+# busy, try the remaining shards non-blockingly before falling back to an uncached
+# Vulkan compile. This preserves reusable pipeline data under transient contention.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "        private bool _disposed;\n        private int _warnedMainCacheOverBudget;",
+    "        private bool _disposed;\n"
+    "        private int _warnedMainCacheOverBudget;\n"
+    "        private long _workerCacheFallbackCount;\n"
+    "        private long _uncachedWorkerCacheFallbackCount;"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            int index = (int)((uint)cacheKey % (uint)_workerStates.Length);
+            object cacheLock = _workerLocks[index];
+
+            if (!Monitor.TryEnter(cacheLock))
+            {
+                action(default);
+
+                return;
+            }
+
+            try
+            {
+                action(_workerStates[index].Cache);
+                NotifyWorkerPipelineCreated(index);
+            }
+            finally
+            {
+                Monitor.Exit(cacheLock);
+            }""",
+    """            int preferredIndex = (int)((uint)cacheKey % (uint)_workerStates.Length);
+
+            // Never wait for a cache shard on a compilation worker. Try the preferred
+            // shard first, then another idle shard, and only compile uncached if all
+            // shards are currently in use.
+            for (int offset = 0; offset < _workerStates.Length; offset++)
+            {
+                int index = (preferredIndex + offset) % _workerStates.Length;
+                object cacheLock = _workerLocks[index];
+
+                if (!Monitor.TryEnter(cacheLock))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    action(_workerStates[index].Cache);
+                    NotifyWorkerPipelineCreated(index);
+
+                    if (offset != 0)
+                    {
+                        Interlocked.Increment(ref _workerCacheFallbackCount);
+                    }
+
+                    return;
+                }
+                finally
+                {
+                    Monitor.Exit(cacheLock);
+                }
+            }
+
+            Interlocked.Increment(ref _uncachedWorkerCacheFallbackCount);
+            action(default);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "        public void MergeAndSave()\n        {\n            ObjectDisposedException.ThrowIf(_disposed, this);",
+    "        public void MergeAndSave()\n"
+    "        {\n"
+    "            ObjectDisposedException.ThrowIf(_disposed, this);\n"
+    "            Logger.Notice.PrintMsg(LogClass.Gpu, $\"DIAGNOSTICS: worker cache routing preferred-shard-busy-fallbacks={Interlocked.Read(ref _workerCacheFallbackCount)}, all-shards-busy-uncached={Interlocked.Read(ref _uncachedWorkerCacheFallbackCount)}.\");"
+)
+
+# Patch 20: keep one urgent lane at AboveNormal and the second at Normal.
+# Both lanes remain demand-only; the lower-priority lane adds throughput without
+# allowing two permanently elevated-priority workers to compete with gameplay.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    'Name = $"Vulkan {name} Demand Compile {index}",\n                        Priority = ThreadPriority.AboveNormal,',
+    'Name = $"Vulkan {name} Demand Compile {index}",\n'
+    '                        Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,'
+)
+
+# Verify the additional cache-routing and demand-priority optimizations landed.
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "preferredIndex + offset")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "_workerCacheFallbackCount")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "_uncachedWorkerCacheFallbackCount")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "all-shards-busy-uncached=")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal")
