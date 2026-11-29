@@ -1066,17 +1066,17 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/TextureStorage.cs", "AccessFlags.Tr
 print("Applied MeloNX 2.7 experimental identity and startup/CPU/GPU diagnostics patches.")
 
 
-# Patch 18: make recorded-pipeline warm-up fair across shader programs and stop
-# rescanning the same collection after its first attempt. The previous per-call
-# limit of eight let a few early shader programs consume most of the global
-# budget; repeated compile completions then rescanned thousands of manifests
-# after the 96-entry budget was exhausted.
+# Patch 18: widen recorded-pipeline warm-up coverage across shader programs.
+# Runtime telemetry showed that two entries per shader let the first 48 eligible
+# programs consume the 96-entry budget. One recent compatible entry per program
+# doubles shader-program coverage without increasing background compile pressure.
+# Each collection still scans only once, and the global budget remains bounded.
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
     "        private static int _remainingRecordedPipelineWarmups = 96;\n"
     "        public int PipelineCacheKey => _pipelineCacheKey;\n",
     "        private static int _remainingRecordedPipelineWarmups = 96;\n"
-    "        private const int MaxRecordedPipelineWarmupsPerShader = 2;\n"
+    "        private const int MaxRecordedPipelineWarmupsPerShader = 1;\n"
     "        private static readonly object _recordedPipelineWarmupLock = new();\n"
     "        private static readonly Dictionary<int, int> _recordedPipelineWarmupsByShader = new();\n"
     "        private int _recordedPipelineWarmupAttempted;\n"
