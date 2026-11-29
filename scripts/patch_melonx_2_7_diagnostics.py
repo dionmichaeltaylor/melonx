@@ -775,7 +775,7 @@ replace_once(
     "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
     "        private readonly int _pipelineCacheKey;\n",
     "        private readonly int _pipelineCacheKey;\n"
-    "        private static int _remainingRecordedPipelineWarmups = 96;\n"
+    "        private static int _remainingRecordedPipelineWarmups = 32;\n"
     "        public int PipelineCacheKey => _pipelineCacheKey;\n"
 )
 replace_once(
@@ -1028,7 +1028,7 @@ def assert_absent(path, unexpected):
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", '_shaderQueue = new("Shader", 1, demandWorkerCount: 0);')
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", '_pipelineQueue = new("Pipeline", 1, demandWorkerCount: PipelineDemandWorkerCount);')
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,")
-assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "_remainingRecordedPipelineWarmups = 96;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "_remainingRecordedPipelineWarmups = 32;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "queued < 8")
 
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "MinimumWorkerCacheBudget = 64L * 1024 * 1024;")
@@ -1051,7 +1051,7 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "public v
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "PipelineManifestMagic = 0x4D325057;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "public int PipelineCacheKey => _pipelineCacheKey;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "QueueRecordedPipelineWarmup();")
-assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "_remainingRecordedPipelineWarmups = 96;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "_remainingRecordedPipelineWarmups = 32;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "queued < 8")
 assert_absent("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "_remainingRecordedPipelineWarmups = 512;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "Interlocked.Decrement(ref _remainingRecordedPipelineWarmups)")
@@ -1073,9 +1073,9 @@ print("Applied MeloNX 2.7 experimental identity and startup/CPU/GPU diagnostics 
 # Each collection still scans only once, and the global budget remains bounded.
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
-    "        private static int _remainingRecordedPipelineWarmups = 96;\n"
+    "        private static int _remainingRecordedPipelineWarmups = 32;\n"
     "        public int PipelineCacheKey => _pipelineCacheKey;\n",
-    "        private static int _remainingRecordedPipelineWarmups = 96;\n"
+    "        private static int _remainingRecordedPipelineWarmups = 32;\n"
     "        private const int MaxRecordedPipelineWarmupsPerShader = 1;\n"
     "        private static readonly object _recordedPipelineWarmupLock = new();\n"
     "        private static readonly Dictionary<int, int> _recordedPipelineWarmupsByShader = new();\n"
