@@ -1064,3 +1064,105 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/TextureStorage.cs", "AccessFlags.Tr
 
 
 print("Applied MeloNX 2.7 experimental identity and startup/CPU/GPU diagnostics patches.")
+
+
+# Patch 18: make recorded-pipeline warm-up fair across shader programs and stop
+# rescanning the same collection after its first attempt. The previous per-call
+# limit of eight let a few early shader programs consume most of the global
+# budget; repeated compile completions then rescanned thousands of manifests
+# after the 96-entry budget was exhausted.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    "        private static int _remainingRecordedPipelineWarmups = 96;\n"
+    "        public int PipelineCacheKey => _pipelineCacheKey;\n",
+    "        private static int _remainingRecordedPipelineWarmups = 96;\n"
+    "        private const int MaxRecordedPipelineWarmupsPerShader = 2;\n"
+    "        private static readonly object _recordedPipelineWarmupLock = new();\n"
+    "        private static readonly Dictionary<int, int> _recordedPipelineWarmupsByShader = new();\n"
+    "        private int _recordedPipelineWarmupAttempted;\n"
+    "        public int PipelineCacheKey => _pipelineCacheKey;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    "        private void QueueRecordedPipelineWarmup()\n",
+    "        private bool TryReserveRecordedPipelineWarmupForShader()\n"
+    "        {\n"
+    "            lock (_recordedPipelineWarmupLock)\n"
+    "            {\n"
+    "                int count = _recordedPipelineWarmupsByShader.TryGetValue(_pipelineCacheKey, out int current) ? current : 0;\n"
+    "                if (count >= MaxRecordedPipelineWarmupsPerShader)\n"
+    "                {\n"
+    "                    return false;\n"
+    "                }\n\n"
+    "                _recordedPipelineWarmupsByShader[_pipelineCacheKey] = count + 1;\n"
+    "                return true;\n"
+    "            }\n"
+    "        }\n\n"
+    "        private void ReleaseRecordedPipelineWarmupForShader()\n"
+    "        {\n"
+    "            lock (_recordedPipelineWarmupLock)\n"
+    "            {\n"
+    "                if (_recordedPipelineWarmupsByShader.TryGetValue(_pipelineCacheKey, out int count))\n"
+    "                {\n"
+    "                    if (count <= 1)\n"
+    "                    {\n"
+    "                        _recordedPipelineWarmupsByShader.Remove(_pipelineCacheKey);\n"
+    "                    }\n"
+    "                    else\n"
+    "                    {\n"
+    "                        _recordedPipelineWarmupsByShader[_pipelineCacheKey] = count - 1;\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "        }\n\n"
+    "        private void QueueRecordedPipelineWarmup()\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    "            if (_disposed || _dummyRenderPass.Value.Handle == 0)\n"
+    "            {\n"
+    "                return;\n"
+    "            }\n\n"
+    "            PipelineUid[] recorded = _gd.PipelineCacheManager.LoadPipelineUids(_pipelineCacheKey);",
+    "            if (_disposed || _dummyRenderPass.Value.Handle == 0 ||\n"
+    "                Interlocked.CompareExchange(ref _remainingRecordedPipelineWarmups, 0, 0) <= 0 ||\n"
+    "                Interlocked.Exchange(ref _recordedPipelineWarmupAttempted, 1) != 0)\n"
+    "            {\n"
+    "                return;\n"
+    "            }\n\n"
+    "            PipelineUid[] recorded = _gd.PipelineCacheManager.LoadPipelineUids(_pipelineCacheKey);"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    "            for (int index = recorded.Length - 1; index >= 0 && queued < 8; index--)",
+    "            for (int index = recorded.Length - 1; index >= 0 && queued < MaxRecordedPipelineWarmupsPerShader; index--)"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    "                if (Interlocked.Decrement(ref _remainingRecordedPipelineWarmups) < 0)\n"
+    "                {\n"
+    "                    Interlocked.Increment(ref _remainingRecordedPipelineWarmups);\n"
+    "                    state.Dispose();\n"
+    "                    break;\n"
+    "                }",
+    "                if (!TryReserveRecordedPipelineWarmupForShader())\n"
+    "                {\n"
+    "                    state.Dispose();\n"
+    "                    break;\n"
+    "                }\n\n"
+    "                if (Interlocked.Decrement(ref _remainingRecordedPipelineWarmups) < 0)\n"
+    "                {\n"
+    "                    Interlocked.Increment(ref _remainingRecordedPipelineWarmups);\n"
+    "                    ReleaseRecordedPipelineWarmupForShader();\n"
+    "                    state.Dispose();\n"
+    "                    break;\n"
+    "                }"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    "                    rejectedOrAlreadyQueued++;\n"
+    "                    Interlocked.Increment(ref _remainingRecordedPipelineWarmups);",
+    "                    rejectedOrAlreadyQueued++;\n"
+    "                    Interlocked.Increment(ref _remainingRecordedPipelineWarmups);\n"
+    "                    ReleaseRecordedPipelineWarmupForShader();"
+)
