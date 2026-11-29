@@ -2,6 +2,7 @@ name: MeloNX 2.7 M2 experimental IPA
 run-name: MeloNX 2.7 M2 experimental IPA (${{ github.ref_name }})
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - m2-experimental-2.7
