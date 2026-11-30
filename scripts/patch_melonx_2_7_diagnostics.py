@@ -1347,3 +1347,179 @@ assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", 'Text("
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", 'Picker("Backend Threading", selection: config.backendThreading)')
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift", 'Text("Experimental Performance")')
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift", 'Picker("Backend Threading", selection: config.backendThreading)')
+
+
+# Patch 24: distribute cache-shard fallback probes while preserving stable affinity.
+# Always try the shader's stable preferred shard first. If it is busy, rotate the
+# first fallback probe across the other shards so concurrent workers do not all
+# stampede the same next shard. Never block a compilation worker on a cache lock.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "        private long _workerCacheFallbackCount;\n"
+    "        private long _uncachedWorkerCacheFallbackCount;",
+    "        private long _workerCacheFallbackCount;\n"
+    "        private long _uncachedWorkerCacheFallbackCount;\n"
+    "        private long _workerCacheProbeCursor;"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            int preferredIndex = (int)((uint)cacheKey % (uint)_workerStates.Length);
+
+            // Never wait for a cache shard on a compilation worker. Try the preferred
+            // shard first, then another idle shard, and only compile uncached if all
+            // shards are currently in use.
+            for (int offset = 0; offset < _workerStates.Length; offset++)
+            {
+                int index = (preferredIndex + offset) % _workerStates.Length;
+                object cacheLock = _workerLocks[index];
+
+                if (!Monitor.TryEnter(cacheLock))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    action(_workerStates[index].Cache);
+                    NotifyWorkerPipelineCreated(index);
+
+                    if (offset != 0)
+                    {
+                        long fallbackCount = Interlocked.Increment(ref _workerCacheFallbackCount);
+                        if ((fallbackCount & 15) == 1)
+                        {
+                            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: worker cache fallback count={fallbackCount}, preferred-shard-busy; used shard {index} instead.");
+                        }
+                    }
+
+                    return;
+                }
+                finally
+                {
+                    Monitor.Exit(cacheLock);
+                }
+            }
+
+            long uncachedFallbackCount = Interlocked.Increment(ref _uncachedWorkerCacheFallbackCount);
+            if ((uncachedFallbackCount & 15) == 1)
+            {
+                Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: worker cache uncached fallback count={uncachedFallbackCount}; all shards busy.");
+            }
+            action(default);""",
+    """            int preferredIndex = (int)((uint)cacheKey % (uint)_workerStates.Length);
+            object preferredLock = _workerLocks[preferredIndex];
+
+            // Preserve stable shader-to-cache affinity whenever its preferred shard is free.
+            if (Monitor.TryEnter(preferredLock))
+            {
+                try
+                {
+                    action(_workerStates[preferredIndex].Cache);
+                    NotifyWorkerPipelineCreated(preferredIndex);
+                    return;
+                }
+                finally
+                {
+                    Monitor.Exit(preferredLock);
+                }
+            }
+
+            // A busy preferred shard is not a reason to block a compiler. Rotate the
+            // first alternate probe across launches/work items to spread fallback traffic.
+            int workerCount = _workerStates.Length;
+            if (workerCount > 1)
+            {
+                int startOffset = 1 + (int)((uint)Interlocked.Increment(ref _workerCacheProbeCursor) % (uint)(workerCount - 1));
+
+                for (int offset = 0; offset < workerCount - 1; offset++)
+                {
+                    int index = (preferredIndex + startOffset + offset) % workerCount;
+                    object cacheLock = _workerLocks[index];
+
+                    if (!Monitor.TryEnter(cacheLock))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        action(_workerStates[index].Cache);
+                        NotifyWorkerPipelineCreated(index);
+
+                        long fallbackCount = Interlocked.Increment(ref _workerCacheFallbackCount);
+                        if ((fallbackCount & 15) == 1)
+                        {
+                            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: worker cache fallback count={fallbackCount}, preferred-shard-busy; used shard {index} instead.");
+                        }
+
+                        return;
+                    }
+                    finally
+                    {
+                        Monitor.Exit(cacheLock);
+                    }
+                }
+            }
+
+            long uncachedFallbackCount = Interlocked.Increment(ref _uncachedWorkerCacheFallbackCount);
+            if ((uncachedFallbackCount & 15) == 1)
+            {
+                Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: worker cache uncached fallback count={uncachedFallbackCount}; all shards busy.");
+            }
+            action(default);"""
+)
+
+# Patch 25: give a second dedicated demand lane elevated priority and measure queue delay.
+# Keep one demand lane at Normal as a safety valve. Queue-wait telemetry separates
+# scheduler backlog from time spent inside the native Vulkan pipeline compiler.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "using System;\nusing System.Collections.Generic;",
+    "using System;\nusing System.Diagnostics;\nusing Ryujinx.Common.Logging;\nusing System.Collections.Generic;"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "                public bool Demanded { get; set; }\n",
+    "                public bool Demanded { get; set; }\n"
+    "                public long EnqueuedTimestamp { get; set; }\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                public void Execute(int workerIndex)
+                {
+                    try
+                    {
+                        _action(workerIndex);""",
+    """                public void Execute(int workerIndex)
+                {
+                    if (Demanded)
+                    {
+                        double queueWaitMs = Stopwatch.GetElapsedTime(EnqueuedTimestamp).TotalMilliseconds;
+                        if (queueWaitMs >= 10)
+                        {
+                            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: demanded pipeline queue wait {queueWaitMs:F1} ms (worker {workerIndex}).");
+                        }
+                    }
+
+                    try
+                    {
+                        _action(workerIndex);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "                item.Demanded = demanded;\n                item.Node = queue.AddLast(item);",
+    "                item.Demanded = demanded;\n"
+    "                item.EnqueuedTimestamp = Stopwatch.GetTimestamp();\n"
+    "                item.Node = queue.AddLast(item);"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,",
+    "Priority = index < 2 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,"
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "private long _workerCacheProbeCursor;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "startOffset = 1 +")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "demanded pipeline queue wait")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "EnqueuedTimestamp = Stopwatch.GetTimestamp();")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "Priority = index < 2 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,")
