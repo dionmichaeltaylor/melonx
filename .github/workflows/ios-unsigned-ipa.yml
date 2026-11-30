@@ -71,7 +71,7 @@ jobs:
           grep -q 'TryReserveRecordedPipelineWarmupForShader' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q '_remainingRecordedPipelineWarmups = 32;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'pipeline warm-up scan shader=' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
-          grep -q 'preferredIndex + offset' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'preferredIndex + startOffset + offset' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'all-shards-busy-uncached=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'worker cache fallback count=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'worker cache uncached fallback count=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
