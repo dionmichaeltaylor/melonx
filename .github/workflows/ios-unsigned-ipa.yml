@@ -80,7 +80,7 @@ jobs:
           grep -q 'Picker("Backend Threading", selection: config.backendThreading)' source/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
           grep -q 'Text("Experimental Performance")' source/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift
           grep -q 'Picker("Backend Threading", selection: config.backendThreading)' source/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift
-          grep -q 'index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
+          grep -q 'Priority = index < 2 ? ThreadPriority.AboveNormal : ThreadPriority.Normal' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q 'MARKETING_VERSION = 2.7;' "$XCODE_PROJECT/project.pbxproj"
           grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.stossy11.MeloNX.Experimental;' "$XCODE_PROJECT/project.pbxproj"
           grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.stossy11.MeloNX.Experimental.RamDonor;' "$XCODE_PROJECT/project.pbxproj"
