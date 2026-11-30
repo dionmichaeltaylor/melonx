@@ -1328,20 +1328,22 @@ for settings_path in (
         settings_path,
         "            // Display Toggles\n            Section(\"Display\") {",
         "            // Experimental Performance\n"
-        "            Section(\"Experimental Performance\") {\n"
+        "            Section {\n"
         "                Picker(\"Backend Threading\", selection: config.backendThreading) {\n"
         "                    ForEach(BackendThreading.allCases) { mode in\n"
         "                        Text(mode.displayName).tag(mode)\n"
         "                    }\n"
         "                }\n"
         "                .pickerStyle(.menu)\n"
+        "            } header: {\n"
+        "                Text(\"Experimental Performance\")\n"
         "            } footer: {\n"
         "                Text(\"Experimental renderer scheduling option. Auto uses the renderer default; Off disables backend threading; On forces it. Results vary by game and device. Change one option at a time.\")\n"
         "            }\n\n"
         "            // Display Toggles\n            Section(\"Display\") {"
     )
 
-assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", 'Section("Experimental Performance")')
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", 'Text("Experimental Performance")')
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", 'Picker("Backend Threading", selection: config.backendThreading)')
-assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift", 'Section("Experimental Performance")')
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift", 'Text("Experimental Performance")')
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift", 'Picker("Backend Threading", selection: config.backendThreading)')
