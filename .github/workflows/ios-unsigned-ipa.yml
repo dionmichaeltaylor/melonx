@@ -59,6 +59,8 @@ jobs:
           grep -q 'MaxSkippedDrawMs = 1000;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'SkippedTooLongWaitMs = 300;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
+          grep -q 'private long _workerCacheProbeCursor;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'startOffset = 1 +' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'demanded pipeline queue wait' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q '_shaderQueue = new("Shader", 1, demandWorkerCount: 0);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q '_pipelineQueue = new("Pipeline", 1, demandWorkerCount: PipelineDemandWorkerCount);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
@@ -69,11 +71,10 @@ jobs:
           grep -q 'TryReserveRecordedPipelineWarmupForShader' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q '_remainingRecordedPipelineWarmups = 96;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'pipeline warm-up scan shader=' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
+          grep -q 'preferredIndex + startOffset + offset' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'all-shards-busy-uncached=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'worker cache fallback count=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'worker cache uncached fallback count=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
-          grep -q 'PreferredShardWaitMs = 100;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
-          grep -q 'Monitor.TryEnter(preferredLock, PreferredShardWaitMs)' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
-          grep -q 'preferred-shard-waits=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
-          if grep -q '_workerCacheProbeCursor' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs; then echo 'stale cross-shard fallback present'; exit 1; fi
           grep -q 'PipelineDemandWorkerCount = 2;' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q 'Text("Experimental Performance")' source/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
           grep -q 'Picker("Backend Threading", selection: config.backendThreading)' source/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
