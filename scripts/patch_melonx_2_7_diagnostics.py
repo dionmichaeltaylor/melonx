@@ -1314,3 +1314,34 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleB
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "worker cache fallback count=")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "worker cache uncached fallback count=")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "PipelineDemandWorkerCount = 3;")
+
+
+# Patch 23: expose the existing backend-threading control in both global and
+# per-game graphics settings. This is an opt-in experiment, not an FPS guarantee:
+# Auto delegates to the renderer, Off disables backend threading, and On forces it.
+# It does not alter the validated M2 pipeline/cache scheduler.
+for settings_path in (
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    "src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift",
+):
+    replace_once(
+        settings_path,
+        "            // Display Toggles\n            Section(\"Display\") {",
+        "            // Experimental Performance\n"
+        "            Section(\"Experimental Performance\") {\n"
+        "                Picker(\"Backend Threading\", selection: config.backendThreading) {\n"
+        "                    ForEach(BackendThreading.allCases) { mode in\n"
+        "                        Text(mode.displayName).tag(mode)\n"
+        "                    }\n"
+        "                }\n"
+        "                .pickerStyle(.menu)\n"
+        "            } footer: {\n"
+        "                Text(\"Experimental renderer scheduling option. Auto uses the renderer default; Off disables backend threading; On forces it. Results vary by game and device. Change one option at a time.\")\n"
+        "            }\n\n"
+        "            // Display Toggles\n            Section(\"Display\") {"
+    )
+
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", 'Section("Experimental Performance")')
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", 'Picker("Backend Threading", selection: config.backendThreading)')
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift", 'Section("Experimental Performance")')
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift", 'Picker("Backend Threading", selection: config.backendThreading)')
