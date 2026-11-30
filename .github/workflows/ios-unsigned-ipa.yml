@@ -59,6 +59,8 @@ jobs:
           grep -q 'RecycleThresholdMultiplier = 3;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'size > state.Budget \* RecycleThresholdMultiplier' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'recycle-threshold=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'if (size <= state.PersistedBytes)' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'GetElapsedTime(diagnosticSaveStart)' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'MaxSkippedDrawMs = 1000;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'SkippedTooLongWaitMs = 300;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs

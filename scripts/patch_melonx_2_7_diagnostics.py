@@ -1547,3 +1547,47 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "long max
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "recycle-threshold=")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "max-skipped-draw-ms={ShaderCollection.MaxSkippedDrawMs}")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "skipped-too-long-wait-ms={ShaderCollection.SkippedTooLongWaitMs}")
+
+
+# Patch 29: do not rewrite an unchanged worker cache snapshot.
+# Build 115 logged 29 checkpoints in the first 23 s, many byte-identical to the
+# previous save (worker 1: 96.32 MiB five times), ~3.5 GB of writes on compile
+# threads during the startup burst. Maintain() saved whenever size >= the persisted
+# size, and over-budget caches bypass the minimum save interval. Only save when the
+# cache has grown past what is on disk. Report save duration on the checkpoint line.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            if (size < state.PersistedBytes)
+            {
+                return;
+            }
+
+            SaveCache(state, size, force);""",
+    """            // A snapshot of the same size holds the same pipelines; rewriting it costs a
+            // full-file write on a compile thread for no gain.
+            if (size <= state.PersistedBytes)
+            {
+                return;
+            }
+
+            SaveCache(state, size, force);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            string temporaryPath = state.Path + ".tmp";
+            long written;""",
+    """            string temporaryPath = state.Path + ".tmp";
+            long written;
+            long diagnosticSaveStart = System.Diagnostics.Stopwatch.GetTimestamp();"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """pipeline cache {(final ? "saved" : "checkpointed")}: {FormatSize(written)}.";""",
+    """pipeline cache {(final ? "saved" : "checkpointed")}: {FormatSize(written)} in {System.Diagnostics.Stopwatch.GetElapsedTime(diagnosticSaveStart).TotalMilliseconds:F0} ms.";"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (size <= state.PersistedBytes)")
+assert_absent("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (size < state.PersistedBytes)")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "long diagnosticSaveStart = System.Diagnostics.Stopwatch.GetTimestamp();")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "GetElapsedTime(diagnosticSaveStart).TotalMilliseconds:F0} ms.")
+
