@@ -1256,22 +1256,10 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "_uncache
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "all-shards-busy-uncached=")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal")
 
-# Patch 21: preserve a little more useful worker-cache history before recycling.
-# The 1.75x window still recycled worker caches repeatedly during a short BOTW session.
-# Raise the bounded persistence window to 2.25x (144 MiB at a 64 MiB worker budget) to retain
-# more reusable pipeline state while keeping the per-worker limit explicit.
-replace_once(
-    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
-    "        private const int RecycleBudgetMultiplierNumerator = 3;\n"
-    "        private const int RecycleBudgetMultiplierDenominator = 2;",
-    "        private const int RecycleBudgetMultiplierNumerator = 9;\n"
-    "        private const int RecycleBudgetMultiplierDenominator = 4;"
-)
-replace_once(
-    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
-    "                $\"over its {FormatSize(state.Budget)} budget.\");",
-    "                $\"over its {FormatSize(state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)} persistence window.\");"
-)
+# Patch 21 rollback: restore the conservative 1.5x cache persistence window.
+# The 2.25x experiment was followed by frequent recycling and poor BOTW frame pacing.
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierNumerator = 3;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierDenominator = 2;")
 
 # Emit cache-shard fallback telemetry when it happens, not only during final save.
 # A running gameplay log can now prove whether preferred-shard contention is real.
@@ -1302,18 +1290,11 @@ replace_once(
     "            action(default);"
 )
 
-# Patch 22: add one more demand-only pipeline worker. These workers only dequeue
-# demanded work; they never consume speculative jobs. Keep the general worker and
-# shader compilation worker counts unchanged to limit additional CPU contention.
-replace_once(
-    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
-    "        private const int PipelineDemandWorkerCount = 2;",
-    "        private const int PipelineDemandWorkerCount = 3;"
-)
-assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierNumerator = 9;")
+# Patch 22 rollback: retain the two-worker demand scheduler. Build 109's third
+# demand worker increased contention without reducing queue latency in BOTW 1.9.0.
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "PipelineDemandWorkerCount = 2;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "worker cache fallback count=")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "worker cache uncached fallback count=")
-assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "PipelineDemandWorkerCount = 3;")
 
 
 # Patch 23: expose the existing backend-threading control in both global and
@@ -1512,14 +1493,9 @@ replace_once(
     "                item.EnqueuedTimestamp = Stopwatch.GetTimestamp();\n"
     "                item.Node = queue.AddLast(item);"
 )
-replace_once(
-    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
-    "Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,",
-    "Priority = index < 2 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,"
-)
 
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "private long _workerCacheProbeCursor;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "startOffset = 1 +")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "demanded pipeline queue wait")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "EnqueuedTimestamp = Stopwatch.GetTimestamp();")
-assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "Priority = index < 2 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,")
