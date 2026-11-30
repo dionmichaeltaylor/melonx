@@ -73,6 +73,10 @@ jobs:
           grep -q 'worker cache fallback count=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'worker cache uncached fallback count=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'PipelineDemandWorkerCount = 3;' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
+          grep -q 'Section("Experimental Performance")' source/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
+          grep -q 'Picker("Backend Threading", selection: config.backendThreading)' source/src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift
+          grep -q 'Section("Experimental Performance")' source/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift
+          grep -q 'Picker("Backend Threading", selection: config.backendThreading)' source/src/MeloNX/MeloNX/UI/Main/Settings/PerGameSettings.swift
           grep -q 'index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q 'MARKETING_VERSION = 2.7;' "$XCODE_PROJECT/project.pbxproj"
           grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.stossy11.MeloNX.Experimental;' "$XCODE_PROJECT/project.pbxproj"
