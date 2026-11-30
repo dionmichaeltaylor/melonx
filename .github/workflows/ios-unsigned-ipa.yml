@@ -56,6 +56,9 @@ jobs:
           grep -q 'MinimumWorkerCacheBudget = 64L \* 1024 \* 1024;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'RecycleBudgetMultiplierNumerator = 3;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'RecycleBudgetMultiplierDenominator = 2;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'RecycleThresholdMultiplier = 3;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'size > state.Budget \* RecycleThresholdMultiplier' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'recycle-threshold=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'MaxSkippedDrawMs = 1000;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'SkippedTooLongWaitMs = 300;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
