@@ -510,15 +510,10 @@ replace_once(
     "            Logger.Notice.PrintMsg(LogClass.Gpu, $\"DIAGNOSTICS: Vulkan cache policy minimum-worker={FormatSize(MinimumWorkerCacheBudget)}, effective-worker={FormatSize(workerBudget)}, persistence-window={FormatSize(workerBudget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)}.\");"
 )
 
-# Request demanded pipelines sooner, then bound each synchronous GPU-thread wait.
-# The previous 500 ms skip window plus 750 ms wait allowed long visible frame stalls.
-# This experiment uses a 250 ms skip window and a 300 ms wait cap; if a pipeline is
-# still compiling, draws may remain skipped briefly rather than blocking for 750 ms.
-replace_once(
-    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
-    "        private const long MaxSkippedDrawMs = 1000;\n        public const int SkippedTooLongWaitMs = 2000;",
-    "        private const long MaxSkippedDrawMs = 1000;\n        public const int SkippedTooLongWaitMs = 300;"
-)
+# Keep the source's skipped-draw policy: skip draws for up to 1000 ms, then wait up
+# to 2000 ms for the in-flight background compile. A shorter wait cap (300 ms) let the
+# GPU thread time out and then compile the same pipeline again synchronously, so a
+# timed-out wait cost the cap plus a full compile instead of the remaining compile time.
 
 # Patch 10: measure the GPU loop's CPU-side work versus FIFO and present waits.
 # This distinguishes expensive emulation/render command processing from time spent
@@ -1039,8 +1034,9 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "DIAGNOST
 assert_absent("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "MinimumWorkerCacheBudget = 96L * 1024 * 1024;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "private const int PipelineDemandWorkerCount = 2;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "private const long MaxSkippedDrawMs = 1000;")
-assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "public const int SkippedTooLongWaitMs = 300;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "public const int SkippedTooLongWaitMs = 2000;")
 assert_absent("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "private const long MaxSkippedDrawMs = 250;")
+assert_absent("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "public const int SkippedTooLongWaitMs = 300;")
 
 assert_contains("src/Ryujinx.Library/Window/WindowBase.cs", "process-avg-ms=")
 assert_contains("src/Ryujinx.Library/Window/WindowBase.cs", "fifo-wait-avg-ms=")
