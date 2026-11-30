@@ -58,7 +58,10 @@ jobs:
           grep -q 'RecycleBudgetMultiplierDenominator = 4;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'MaxSkippedDrawMs = 250;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
           grep -q 'SkippedTooLongWaitMs = 300;' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
-          grep -q 'index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
+          grep -q 'Priority = index < 2 ? ThreadPriority.AboveNormal : ThreadPriority.Normal' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
+          grep -q 'private long _workerCacheProbeCursor;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'startOffset = 1 +' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'demanded pipeline queue wait' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q '_shaderQueue = new("Shader", 1, demandWorkerCount: 0);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q '_pipelineQueue = new("Pipeline", 1, demandWorkerCount: PipelineDemandWorkerCount);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q 'queued < MaxRecordedPipelineWarmupsPerShader' source/src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs
