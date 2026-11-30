@@ -775,7 +775,7 @@ replace_once(
     "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
     "        private readonly int _pipelineCacheKey;\n",
     "        private readonly int _pipelineCacheKey;\n"
-    "        private static int _remainingRecordedPipelineWarmups = 32;\n"
+    "        private static int _remainingRecordedPipelineWarmups = 96;\n"
     "        public int PipelineCacheKey => _pipelineCacheKey;\n"
 )
 replace_once(
@@ -1073,9 +1073,9 @@ print("Applied MeloNX 2.7 experimental identity and startup/CPU/GPU diagnostics 
 # Each collection still scans only once, and the global budget remains bounded.
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
-    "        private static int _remainingRecordedPipelineWarmups = 32;\n"
+    "        private static int _remainingRecordedPipelineWarmups = 96;\n"
     "        public int PipelineCacheKey => _pipelineCacheKey;\n",
-    "        private static int _remainingRecordedPipelineWarmups = 32;\n"
+    "        private static int _remainingRecordedPipelineWarmups = 96;\n"
     "        private const int MaxRecordedPipelineWarmupsPerShader = 1;\n"
     "        private static readonly object _recordedPipelineWarmupLock = new();\n"
     "        private static readonly Dictionary<int, int> _recordedPipelineWarmupsByShader = new();\n"
@@ -1257,14 +1257,14 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "all-shar
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal")
 
 # Patch 21: preserve a little more useful worker-cache history before recycling.
-# The 1.5x window recycled caches as soon as they crossed 96 MiB (64 MiB budget),
-# often discarding useful state during a single play session. A bounded 1.75x
-# window allows snapshots up to 112 MiB and recycles only beyond that point.
+# The 1.75x window still recycled worker caches repeatedly during a short BOTW session.
+# Raise the bounded persistence window to 2.25x (144 MiB at a 64 MiB worker budget) to retain
+# more reusable pipeline state while keeping the per-worker limit explicit.
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
     "        private const int RecycleBudgetMultiplierNumerator = 3;\n"
     "        private const int RecycleBudgetMultiplierDenominator = 2;",
-    "        private const int RecycleBudgetMultiplierNumerator = 7;\n"
+    "        private const int RecycleBudgetMultiplierNumerator = 9;\n"
     "        private const int RecycleBudgetMultiplierDenominator = 4;"
 )
 replace_once(
@@ -1310,7 +1310,7 @@ replace_once(
     "        private const int PipelineDemandWorkerCount = 2;",
     "        private const int PipelineDemandWorkerCount = 3;"
 )
-assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierNumerator = 7;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierNumerator = 9;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "worker cache fallback count=")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "worker cache uncached fallback count=")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "PipelineDemandWorkerCount = 3;")
