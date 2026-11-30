@@ -464,12 +464,14 @@ replace_once(
 )
 
 
-# Patch 9/17: use a 1.5x persistence window to bound aggregate worker-cache growth.
-# Snapshots remain device/driver-specific and are recovered on the next launch.
+# Patch 9/17/28: use a 2.5x persistence window (160 MiB per 64 MiB worker).
+# Build 112/114 logs showed BOTW's ~1,100-pipeline startup set needs ~105-115 MiB
+# per shard, so a 96 MiB (1.5x) cap left every snapshot short and the overflow was
+# recompiled on every launch. Snapshots remain device/driver-specific.
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
     "        private const long RecycleBudgetMultiplier = 2;",
-    "        private const int RecycleBudgetMultiplierNumerator = 3;\n"
+    "        private const int RecycleBudgetMultiplierNumerator = 5;\n"
     "        private const int RecycleBudgetMultiplierDenominator = 2;"
 )
 replace_once(
@@ -507,17 +509,16 @@ replace_once(
     "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
     "            long workerBudget = Math.Max(MinimumWorkerCacheBudget, (TotalCacheBudget - MainCacheBudget) / Math.Max(1, workerCount));",
     "            long workerBudget = Math.Max(MinimumWorkerCacheBudget, (TotalCacheBudget - MainCacheBudget) / Math.Max(1, workerCount));\n"
-    "            Logger.Notice.PrintMsg(LogClass.Gpu, $\"DIAGNOSTICS: Vulkan cache policy minimum-worker={FormatSize(MinimumWorkerCacheBudget)}, effective-worker={FormatSize(workerBudget)}, persistence-window={FormatSize(workerBudget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)}.\");"
+    "            Logger.Notice.PrintMsg(LogClass.Gpu, $\"DIAGNOSTICS: Vulkan cache policy minimum-worker={FormatSize(MinimumWorkerCacheBudget)}, effective-worker={FormatSize(workerBudget)}, persistence-window={FormatSize(workerBudget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)}, recycle-threshold={FormatSize(workerBudget * RecycleThresholdMultiplier)}, max-skipped-draw-ms={ShaderCollection.MaxSkippedDrawMs}, skipped-too-long-wait-ms={ShaderCollection.SkippedTooLongWaitMs}.\");"
 )
 
-# Request demanded pipelines sooner, then bound each synchronous GPU-thread wait.
-# The previous 500 ms skip window plus 750 ms wait allowed long visible frame stalls.
-# This experiment uses a 250 ms skip window and a 300 ms wait cap; if a pipeline is
-# still compiling, draws may remain skipped briefly rather than blocking for 750 ms.
+# Keep the source's 1000 ms skipped-draw window, then cap each synchronous GPU-thread
+# wait for the in-flight background compile at 300 ms. MaxSkippedDrawMs is made public
+# (value unchanged) so the cache-policy DIAGNOSTICS line can report it.
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
     "        private const long MaxSkippedDrawMs = 1000;\n        public const int SkippedTooLongWaitMs = 2000;",
-    "        private const long MaxSkippedDrawMs = 1000;\n        public const int SkippedTooLongWaitMs = 300;"
+    "        public const long MaxSkippedDrawMs = 1000;\n        public const int SkippedTooLongWaitMs = 300;"
 )
 
 # Patch 10: measure the GPU loop's CPU-side work versus FIFO and present waits.
@@ -1032,15 +1033,15 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "_remainingRe
 assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "queued < 8")
 
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "MinimumWorkerCacheBudget = 64L * 1024 * 1024;")
-assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierNumerator = 3;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierNumerator = 5;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierDenominator = 2;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "long maxSnapshotBytes = budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "DIAGNOSTICS: Vulkan cache policy minimum-worker=")
 assert_absent("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "MinimumWorkerCacheBudget = 96L * 1024 * 1024;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "private const int PipelineDemandWorkerCount = 2;")
-assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "private const long MaxSkippedDrawMs = 1000;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "public const long MaxSkippedDrawMs = 1000;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "public const int SkippedTooLongWaitMs = 300;")
-assert_absent("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "private const long MaxSkippedDrawMs = 250;")
+assert_absent("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "MaxSkippedDrawMs = 250;")
 
 assert_contains("src/Ryujinx.Library/Window/WindowBase.cs", "process-avg-ms=")
 assert_contains("src/Ryujinx.Library/Window/WindowBase.cs", "fifo-wait-avg-ms=")
@@ -1256,9 +1257,9 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "_uncache
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "all-shards-busy-uncached=")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal")
 
-# Patch 21 rollback: restore the conservative 1.5x cache persistence window.
-# The 2.25x experiment was followed by frequent recycling and poor BOTW frame pacing.
-assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierNumerator = 3;")
+# Patch 21: the 2.25x experiment (save and recycle at the same 144 MiB) recycled often.
+# Patch 28 instead saves up to 2.5x (160 MiB) and only recycles past 3x (192 MiB).
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierNumerator = 5;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierDenominator = 2;")
 
 # Emit cache-shard fallback telemetry when it happens, not only during final save.
@@ -1499,3 +1500,50 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "startOff
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "demanded pipeline queue wait")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "EnqueuedTimestamp = Stopwatch.GetTimestamp();")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,")
+
+
+# Patch 26/28: decouple worker-cache recycling from the persistence window.
+# Snapshots are capped at budget * 5/2 (160 MiB per worker), but an in-memory cache is
+# only recycled past budget * 3 (192 MiB). Between the two, the cache keeps its compiled
+# pipelines live and is not persisted; the previous snapshot stands.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "        private const int RecycleBudgetMultiplierDenominator = 2;",
+    "        private const int RecycleBudgetMultiplierDenominator = 2;\n"
+    "        private const int RecycleThresholdMultiplier = 3;"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            if (size > state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)
+            {
+                if (allowRecycle)
+                {
+                    Recycle(state, size);
+                }
+
+                return;
+            }""",
+    """            if (size > state.Budget * RecycleThresholdMultiplier)
+            {
+                if (allowRecycle)
+                {
+                    Recycle(state, size);
+                }
+
+                return;
+            }
+
+            // Past the persistence window but under the recycle threshold: keep the cache
+            // live, but do not persist it; the previous snapshot stands.
+            if (size > state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)
+            {
+                return;
+            }"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "private const int RecycleThresholdMultiplier = 3;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (size > state.Budget * RecycleThresholdMultiplier)")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "long maxSnapshotBytes = budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "recycle-threshold=")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "max-skipped-draw-ms={ShaderCollection.MaxSkippedDrawMs}")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "skipped-too-long-wait-ms={ShaderCollection.SkippedTooLongWaitMs}")
