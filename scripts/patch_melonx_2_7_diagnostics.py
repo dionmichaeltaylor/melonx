@@ -1759,3 +1759,30 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "Priority = index == 0 && elevateLeadDemandWorker ? ThreadPriority.AboveNormal : ThreadPriority.Normal,")
 assert_absent("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "demandWorkerCount: 0")
 
+
+# Patch 33: keep each game's Vulkan pipeline caches in its own directory.
+# Cache file names only encode GPU vendor/device/driver, so every game loaded and
+# extended the same five worker shards (Build 119's Age of Calamity run started from
+# BOTW's snapshots). One game's pipelines filled and could overwrite another's
+# snapshots. Use cache/vulkan/<TITLEID>/ when a title is known; the shared directory
+# remains the fallback. Pipeline warm-up manifests follow the same directory.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """                _cacheDirectory = Path.Combine(AppDataManager.BaseDirPath, "cache", "vulkan");""",
+    """                string cacheTitleId = Ryujinx.Common.TitleIDs.CurrentApplication.Value.OrDefault();
+                bool perTitleCache = !string.IsNullOrEmpty(cacheTitleId) &&
+                    cacheTitleId.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+
+                // Per-game caches: one game's pipelines must not fill or overwrite another's snapshots.
+                _cacheDirectory = perTitleCache
+                    ? Path.Combine(AppDataManager.BaseDirPath, "cache", "vulkan", cacheTitleId.ToUpperInvariant())
+                    : Path.Combine(AppDataManager.BaseDirPath, "cache", "vulkan");
+
+                Logger.Notice.PrintMsg(
+                    LogClass.Gpu,
+                    $"DIAGNOSTICS: Vulkan pipeline cache directory is {(perTitleCache ? $"per-title {cacheTitleId.ToUpperInvariant()}" : "shared (no title id)")}.");"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "TitleIDs.CurrentApplication.Value.OrDefault()")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "DIAGNOSTICS: Vulkan pipeline cache directory is")
+
