@@ -2113,3 +2113,95 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "public v
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "_pipelineCacheManager.FlushPipelineManifestsIfDue();")
 assert_absent("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "Persist the first observation immediately")
 
+
+# Patch 37: checkpoint the main pipeline cache during play.
+# The main cache holds pipelines the GPU thread creates itself (synchronous compiles and
+# the non-blocking fast path), but it is only saved by MergeAndSave() on a clean renderer
+# shutdown, which iOS rarely gives the app: every Build 112-119 log started with
+# "0.00 KiB main data". Speculative compile workers now checkpoint it after 8 new main
+# pipelines, at most every 30 s, only when its lock is free (TryEnter), and only when it
+# has grown and fits its persistence window. The GPU thread's non-blocking path already
+# uses TryEnter, so a checkpoint makes it queue instead of stalling.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "        public void MergeAndSave()\n",
+    """        private const int MainCheckpointPipelineInterval = 8;
+        private const long MainCheckpointMinIntervalMs = 30_000;
+        private long _lastMainCheckpointMs = Environment.TickCount64;
+
+        /// <summary>
+        /// Persists the main cache during play. Called from compile workers only; never blocks
+        /// on the main cache lock, which the GPU thread uses for its own pipeline creation.
+        /// </summary>
+        public void CheckpointMainCacheIfDue()
+        {
+            CacheState state = _mainState;
+
+            if (_disposed || state.Frozen || string.IsNullOrEmpty(state.Path) ||
+                Volatile.Read(ref state.PipelineCount) - state.SavedPipelineCount < MainCheckpointPipelineInterval)
+            {
+                return;
+            }
+
+            long now = Environment.TickCount64;
+
+            if (now - Interlocked.Read(ref _lastMainCheckpointMs) < MainCheckpointMinIntervalMs ||
+                !_mainCacheLock.TryEnter())
+            {
+                return;
+            }
+
+            try
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                Interlocked.Exchange(ref _lastMainCheckpointMs, now);
+                state.SavedPipelineCount = Volatile.Read(ref state.PipelineCount);
+                state.LastSaveTimestamp = now;
+
+                long size = GetCacheDataSize(state);
+
+                if (size <= 0)
+                {
+                    return;
+                }
+
+                state.OnMeasured(size);
+
+                if (size > state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator ||
+                    size <= state.PersistedBytes)
+                {
+                    return;
+                }
+
+                SaveCache(state, size, final: false);
+            }
+            finally
+            {
+                _mainCacheLock.Exit();
+            }
+        }
+
+        public void MergeAndSave()
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                if (!IsDemandCompileThread)
+                {
+                    _pipelineCacheManager.FlushPipelineManifestsIfDue();
+                }""",
+    """                if (!IsDemandCompileThread)
+                {
+                    _pipelineCacheManager.FlushPipelineManifestsIfDue();
+                    _pipelineCacheManager.CheckpointMainCacheIfDue();
+                }"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "public void CheckpointMainCacheIfDue()")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "!_mainCacheLock.TryEnter()")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "_pipelineCacheManager.CheckpointMainCacheIfDue();")
+
