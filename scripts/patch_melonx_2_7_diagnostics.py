@@ -1721,3 +1721,41 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (_wor
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "full-shard uncached count=")
 assert_absent("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "                    Recycle(state, size);")
 
+
+# Patch 32: give demanded shader-module compiles their own lane.
+# Patch 8 removed the shader queue's demand thread, assuming it had no demanded work,
+# but PromoteBackgroundCompilation() promotes shader modules into the shader demand
+# queue. Those then waited behind speculative work on the single Lowest-priority shader
+# worker, while the GPU thread skipped draws (Build 118: all 10 skipped-too-long reports
+# at 1:16-1:26). Add one demand-only shader thread at Normal priority; the pipeline
+# queue's lead demand lane stays AboveNormal.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            // The shader queue has no demanded pipeline work. Reassign its otherwise-idle demand-only
+            // thread to the pipeline queue, where a second urgent lane reduces demand backlog.
+            // Keep compilation concurrency deliberately small on unified-memory mobile devices.
+            // One shader worker and one speculative pipeline worker leave CPU headroom for the
+            // emulated guest and render thread; the two dedicated demand lanes remain available.
+            _shaderQueue = new("Shader", 1, demandWorkerCount: 0);""",
+    """            // Keep compilation concurrency deliberately small on unified-memory mobile devices.
+            // One speculative worker per queue leaves CPU headroom for the emulated guest and
+            // render thread. Demanded shader modules (promoted when the GPU thread needs a
+            // program) get one Normal-priority lane; pipelines keep two demand lanes.
+            _shaderQueue = new("Shader", 1, demandWorkerCount: 1, elevateLeadDemandWorker: false);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "            public WorkerQueue(string name, int workerCount, int demandWorkerCount = 1)",
+    "            public WorkerQueue(string name, int workerCount, int demandWorkerCount = 1, bool elevateLeadDemandWorker = true)"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "                        Priority = index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal,",
+    "                        Priority = index == 0 && elevateLeadDemandWorker ? ThreadPriority.AboveNormal : ThreadPriority.Normal,"
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", '_shaderQueue = new("Shader", 1, demandWorkerCount: 1, elevateLeadDemandWorker: false);')
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", '_pipelineQueue = new("Pipeline", 1, demandWorkerCount: PipelineDemandWorkerCount);')
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "Priority = index == 0 && elevateLeadDemandWorker ? ThreadPriority.AboveNormal : ThreadPriority.Normal,")
+assert_absent("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "demandWorkerCount: 0")
+
