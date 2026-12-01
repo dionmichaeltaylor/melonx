@@ -1642,3 +1642,82 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "public l
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "pipeline cache live at")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "state.DiagnosticReportedBytes = 0;")
 
+
+# Patch 31: freeze a full worker cache instead of recycling it.
+# Build 117 (41 min) recycled four shards at 4:53-7:24 once they passed 320 MiB, with
+# 100-240 ms frame spikes next to each recycle. By then the startup pipelines are live
+# objects, so a shard's later hits are rare; emptying it only adds a 320 MiB destroy and
+# rebuild on a compile thread. At the threshold, mark the shard full and leave it in
+# place: new pipelines for that shard compile uncached (fallback never writes into a full
+# shard), so it stops growing and memory stays capped at 5x (320 MiB) per worker.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "            public long DiagnosticReportedBytes;\n",
+    "            public long DiagnosticReportedBytes;\n"
+    "            public volatile bool Full;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            if (size > state.Budget * RecycleThresholdMultiplier)
+            {
+                if (allowRecycle)
+                {
+                    Recycle(state, size);
+                }
+
+                return;
+            }""",
+    """            if (size > state.Budget * RecycleThresholdMultiplier)
+            {
+                if (allowRecycle && !state.Full)
+                {
+                    state.Full = true;
+                    Logger.Notice.PrintMsg(
+                        LogClass.Gpu,
+                        $"DIAGNOSTICS: Vulkan {state.Description} pipeline cache full at {FormatSize(size)} " +
+                        $"({state.PipelineCount} pipelines since load); keeping it, further pipelines for this shard compile uncached.");
+                }
+
+                return;
+            }"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "            object preferredLock = _workerLocks[preferredIndex];\n",
+    "            object preferredLock = _workerLocks[preferredIndex];\n\n"
+    "            // A full shard is not destroyed (Build 117 recycles sat next to frame spikes);\n"
+    "            // work for it compiles uncached so the shard stops growing.\n"
+    "            if (_workerStates[preferredIndex].Full)\n"
+    "            {\n"
+    "                long fullCount = Interlocked.Increment(ref _fullShardUncachedCount);\n"
+    "                if ((fullCount & 63) == 1)\n"
+    "                {\n"
+    "                    Logger.Notice.PrintMsg(LogClass.Gpu, $\"DIAGNOSTICS: worker cache full-shard uncached count={fullCount} (shard {preferredIndex}).\");\n"
+    "                }\n\n"
+    "                action(default);\n"
+    "                return;\n"
+    "            }\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "                    object cacheLock = _workerLocks[index];\n",
+    "                    object cacheLock = _workerLocks[index];\n\n"
+    "                    if (_workerStates[index].Full)\n"
+    "                    {\n"
+    "                        continue;\n"
+    "                    }\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "        private long _workerCacheProbeCursor;",
+    "        private long _workerCacheProbeCursor;\n"
+    "        private long _fullShardUncachedCount;"
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "public volatile bool Full;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "pipeline cache full at")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (_workerStates[preferredIndex].Full)")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (_workerStates[index].Full)")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "full-shard uncached count=")
+assert_absent("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "                    Recycle(state, size);")
+
