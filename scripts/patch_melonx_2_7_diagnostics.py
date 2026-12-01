@@ -1786,3 +1786,141 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "TitleIDs.CurrentApplication.Value.OrDefault()")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "DIAGNOSTICS: Vulkan pipeline cache directory is")
 
+
+# Patch 34: demanded compile work never runs at Lowest priority.
+# The speculative worker (ThreadPriority.Lowest) also takes demand-queue items, and a
+# job promoted while already running stays on it: Build 118/119 logs show about a third
+# of demanded pipelines executed on "Vulkan Pipeline Compile 0" while the GPU thread
+# waited or skipped draws. Run demanded items at least at Normal priority, raise a
+# running job's thread when it is promoted, and restore the worker's own priority after.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "                public long EnqueuedTimestamp { get; set; }\n",
+    "                public long EnqueuedTimestamp { get; set; }\n"
+    "                public Thread Runner { get; set; }\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                    if (_stopping ||
+                        !_scheduled.TryGetValue(task, out WorkItem item) ||
+                        item.Demanded ||
+                        item.Node == null)
+                    {
+                        return;
+                    }""",
+    """                    if (_stopping ||
+                        !_scheduled.TryGetValue(task, out WorkItem item) ||
+                        item.Demanded)
+                    {
+                        return;
+                    }
+
+                    if (item.Node == null)
+                    {
+                        // Already running: the GPU thread now needs it, so do not leave it at Lowest.
+                        item.Demanded = true;
+                        RaiseToNormal(item.Runner);
+
+                        return;
+                    }"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            private void WorkerLoop(int workerIndex, bool demandOnly)
+            {
+                while (true)
+                {
+                    WorkItem item;
+
+                    lock (_queueLock)
+                    {
+                        while ((item = TryTake(demandOnly)) == null)
+                        {
+                            if (_stopping)
+                            {
+                                return;
+                            }
+
+                            Monitor.Wait(_queueLock);
+                        }
+                    }
+
+                    item.Execute(workerIndex);
+
+                    lock (_queueLock)
+                    {
+                        _scheduled.Remove(item.Completion.Task);
+                    }
+                }
+            }""",
+    """            private static void RaiseToNormal(Thread thread)
+            {
+                if (thread == null || thread.Priority >= ThreadPriority.Normal)
+                {
+                    return;
+                }
+
+                try
+                {
+                    thread.Priority = ThreadPriority.Normal;
+                }
+                catch (Exception exception) when (exception is ThreadStateException or PlatformNotSupportedException)
+                {
+                    // Best effort; the job still completes at the worker's own priority.
+                }
+            }
+
+            private void WorkerLoop(int workerIndex, bool demandOnly)
+            {
+                ThreadPriority basePriority = Thread.CurrentThread.Priority;
+
+                while (true)
+                {
+                    WorkItem item;
+
+                    lock (_queueLock)
+                    {
+                        while ((item = TryTake(demandOnly)) == null)
+                        {
+                            if (_stopping)
+                            {
+                                return;
+                            }
+
+                            Monitor.Wait(_queueLock);
+                        }
+
+                        item.Runner = Thread.CurrentThread;
+
+                        if (item.Demanded)
+                        {
+                            RaiseToNormal(item.Runner);
+                        }
+                    }
+
+                    item.Execute(workerIndex);
+
+                    lock (_queueLock)
+                    {
+                        _scheduled.Remove(item.Completion.Task);
+                        item.Runner = null;
+                    }
+
+                    if (Thread.CurrentThread.Priority != basePriority)
+                    {
+                        try
+                        {
+                            Thread.CurrentThread.Priority = basePriority;
+                        }
+                        catch (Exception exception) when (exception is ThreadStateException or PlatformNotSupportedException)
+                        {
+                        }
+                    }
+                }
+            }"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "public Thread Runner { get; set; }")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "private static void RaiseToNormal(Thread thread)")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "ThreadPriority basePriority = Thread.CurrentThread.Priority;")
+
