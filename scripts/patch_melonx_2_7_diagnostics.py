@@ -1258,7 +1258,7 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "all-shar
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "index == 0 ? ThreadPriority.AboveNormal : ThreadPriority.Normal")
 
 # Patch 21: the 2.25x experiment (save and recycle at the same 144 MiB) recycled often.
-# Patch 28 instead saves up to 2.5x (160 MiB) and only recycles past 3x (192 MiB).
+# Patch 28/30 instead saves up to 2.5x (160 MiB) and only recycles past 5x (320 MiB).
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierNumerator = 5;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "RecycleBudgetMultiplierDenominator = 2;")
 
@@ -1504,13 +1504,13 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
 
 # Patch 26/28: decouple worker-cache recycling from the persistence window.
 # Snapshots are capped at budget * 5/2 (160 MiB per worker), but an in-memory cache is
-# only recycled past budget * 3 (192 MiB). Between the two, the cache keeps its compiled
+# only recycled past budget * 5 (320 MiB; Patch 30). Between the two, the cache keeps its compiled
 # pipelines live and is not persisted; the previous snapshot stands.
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
     "        private const int RecycleBudgetMultiplierDenominator = 2;",
     "        private const int RecycleBudgetMultiplierDenominator = 2;\n"
-    "        private const int RecycleThresholdMultiplier = 3;"
+    "        private const int RecycleThresholdMultiplier = 5;"
 )
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
@@ -1541,7 +1541,7 @@ replace_once(
             }"""
 )
 
-assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "private const int RecycleThresholdMultiplier = 3;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "private const int RecycleThresholdMultiplier = 5;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (size > state.Budget * RecycleThresholdMultiplier)")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "long maxSnapshotBytes = budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "recycle-threshold=")
@@ -1590,4 +1590,55 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (size
 assert_absent("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (size < state.PersistedBytes)")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "long diagnosticSaveStart = System.Diagnostics.Stopwatch.GetTimestamp();")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "GetElapsedTime(diagnosticSaveStart).TotalMilliseconds:F0} ms.")
+
+
+# Patch 30: stop recycling worker caches during the startup burst, and measure them.
+# Build 116 (second launch) loaded ~156-160 MiB snapshots, then recycled shards to
+# empty at 6-28 s once they passed 192 MiB, discarding the loaded snapshot mid-burst:
+# startup slow compiles rose to 1,598. The recycle threshold is now 5x (320 MiB, set in
+# Patch 26 above). Log each shard's live size every 16 MiB past the persistence window,
+# so the true size of BOTW's startup working set is visible in device logs.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "            public bool WarnedOverBudget;\n",
+    "            public bool WarnedOverBudget;\n"
+    "            public long DiagnosticReportedBytes;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            // Past the persistence window but under the recycle threshold: keep the cache
+            // live, but do not persist it; the previous snapshot stands.
+            if (size > state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)
+            {
+                return;
+            }""",
+    """            // Past the persistence window but under the recycle threshold: keep the cache
+            // live, but do not persist it; the previous snapshot stands.
+            if (size > state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)
+            {
+                if (size >= state.DiagnosticReportedBytes + 16L * 1024 * 1024)
+                {
+                    state.DiagnosticReportedBytes = size;
+                    Logger.Notice.PrintMsg(
+                        LogClass.Gpu,
+                        $"DIAGNOSTICS: Vulkan {state.Description} pipeline cache live at {FormatSize(size)} " +
+                        $"({state.PipelineCount} pipelines since load), past the " +
+                        $"{FormatSize(state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)} persistence window; " +
+                        $"recycle at {FormatSize(state.Budget * RecycleThresholdMultiplier)}.");
+                }
+
+                return;
+            }"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "            state.WarnedOverBudget = false;\n",
+    "            state.WarnedOverBudget = false;\n"
+    "            state.DiagnosticReportedBytes = 0;\n"
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "private const int RecycleThresholdMultiplier = 5;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "public long DiagnosticReportedBytes;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "pipeline cache live at")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "state.DiagnosticReportedBytes = 0;")
 

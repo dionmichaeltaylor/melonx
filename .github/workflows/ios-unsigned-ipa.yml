@@ -56,7 +56,8 @@ jobs:
           grep -q 'MinimumWorkerCacheBudget = 64L \* 1024 \* 1024;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'RecycleBudgetMultiplierNumerator = 5;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'RecycleBudgetMultiplierDenominator = 2;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
-          grep -q 'RecycleThresholdMultiplier = 3;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'RecycleThresholdMultiplier = 5;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'pipeline cache live at' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'size > state.Budget \* RecycleThresholdMultiplier' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'recycle-threshold=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'if (size <= state.PersistedBytes)' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
