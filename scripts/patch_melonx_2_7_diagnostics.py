@@ -1966,3 +1966,150 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "IsDemandCompileThread = demandOnly;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (BackgroundCompilationScheduler.IsDemandCompileThread &&")
 
+
+# Patch 36: no pipeline-manifest file writes on the GPU thread.
+# RecordPipelineUid() runs on every pipeline creation, including synchronous ones on the
+# GPU thread, and rewrote a manifest file on the first new entry, every 8th new entry and
+# every 8th repeat creation even when nothing changed, all under a lock the GPU thread
+# also takes. Now it only marks manifests dirty. Speculative compile workers flush dirty
+# manifests at most every 10 s, 64 files at a time, writing outside the lock. Dispose
+# still saves everything that remains dirty.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """                        int touches = _pipelineManifestTouches.TryGetValue(shaderKey, out int count) ? count + 1 : 1;
+                        _pipelineManifestTouches[shaderKey] = touches;
+
+                        if ((touches & 7) == 0)
+                        {
+                            SavePipelineManifestLocked(shaderKey);
+                        }
+
+                        return;""",
+    """                        return;"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """                entries.Add(uid);
+                _dirtyPipelineManifests.Add(shaderKey);
+
+                // Persist the first observation immediately, then checkpoint in small batches.
+                if (entries.Count == 1 || (entries.Count & 7) == 0)
+                {
+                    SavePipelineManifestLocked(shaderKey);
+                }""",
+    """                entries.Add(uid);
+                _dirtyPipelineManifests.Add(shaderKey);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    "        private void SaveDirtyPipelineManifests()\n",
+    """        private const long PipelineManifestFlushIntervalMs = 10_000;
+        private const int MaxPipelineManifestFlushBatch = 64;
+        private long _lastPipelineManifestFlushMs = Environment.TickCount64;
+
+        /// <summary>
+        /// Writes a bounded batch of dirty warm-up manifests. Called from compile workers, never
+        /// the GPU thread; files are written outside the manifest lock so recording never waits on I/O.
+        /// </summary>
+        public void FlushPipelineManifestsIfDue()
+        {
+            if (_disposed || string.IsNullOrEmpty(_cacheDirectory))
+            {
+                return;
+            }
+
+            long now = Environment.TickCount64;
+            long last = Interlocked.Read(ref _lastPipelineManifestFlushMs);
+
+            if (now - last < PipelineManifestFlushIntervalMs ||
+                Interlocked.CompareExchange(ref _lastPipelineManifestFlushMs, now, last) != last)
+            {
+                return;
+            }
+
+            List<(int Key, PipelineUid[] Entries)> batch = new();
+
+            lock (_pipelineManifestLock)
+            {
+                foreach (int shaderKey in _dirtyPipelineManifests)
+                {
+                    if (batch.Count == MaxPipelineManifestFlushBatch)
+                    {
+                        break;
+                    }
+
+                    batch.Add((shaderKey, _pipelineManifests[shaderKey].ToArray()));
+                }
+
+                foreach ((int shaderKey, _) in batch)
+                {
+                    _dirtyPipelineManifests.Remove(shaderKey);
+                }
+            }
+
+            foreach ((int shaderKey, PipelineUid[] entries) in batch)
+            {
+                if (!WritePipelineManifest(shaderKey, entries))
+                {
+                    lock (_pipelineManifestLock)
+                    {
+                        _dirtyPipelineManifests.Add(shaderKey);
+                    }
+                }
+            }
+        }
+
+        private bool WritePipelineManifest(int shaderKey, PipelineUid[] entries)
+        {
+            string path = Path.Combine(_cacheDirectory, $"pipelines-{shaderKey:X8}.m2pw");
+            string temporaryPath = $"{path}.{Environment.CurrentManagedThreadId}.tmp";
+
+            try
+            {
+                Directory.CreateDirectory(_cacheDirectory);
+
+                using (FileStream stream = new(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (BinaryWriter writer = new(stream))
+                {
+                    writer.Write(PipelineManifestMagic);
+                    writer.Write(PipelineManifestVersion);
+                    PipelineUid sample = default;
+                    writer.Write(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref sample, 1)).Length);
+                    writer.Write(entries.Length);
+                    writer.Write(MemoryMarshal.AsBytes(entries.AsSpan()));
+                }
+
+                File.Move(temporaryPath, path, true);
+
+                return true;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                Logger.Warning?.PrintMsg(LogClass.Gpu, $"Failed to save Vulkan pipeline manifest: {exception.Message}");
+                try { File.Delete(temporaryPath); } catch { }
+
+                return false;
+            }
+        }
+
+        private void SaveDirtyPipelineManifests()
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "            return _pipelineQueue.Schedule(_ => _pipelineCacheManager.UseWorkerCache(cacheKey, action), highPriority, demanded);",
+    """            return _pipelineQueue.Schedule(_ =>
+            {
+                _pipelineCacheManager.UseWorkerCache(cacheKey, action);
+
+                if (!IsDemandCompileThread)
+                {
+                    _pipelineCacheManager.FlushPipelineManifestsIfDue();
+                }
+            }, highPriority, demanded);"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "public void FlushPipelineManifestsIfDue()")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "_pipelineCacheManager.FlushPipelineManifestsIfDue();")
+assert_absent("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "Persist the first observation immediately")
+

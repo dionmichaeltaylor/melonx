@@ -61,6 +61,7 @@ jobs:
           grep -q 'pipeline cache full at' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'TitleIDs.CurrentApplication.Value.OrDefault()' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'if (BackgroundCompilationScheduler.IsDemandCompileThread &&' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
+          grep -q 'public void FlushPipelineManifestsIfDue()' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'if (_workerStates\[preferredIndex\].Full)' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'size > state.Budget \* RecycleThresholdMultiplier' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'recycle-threshold=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
