@@ -2205,3 +2205,27 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "public v
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "!_mainCacheLock.TryEnter()")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "_pipelineCacheManager.CheckpointMainCacheIfDue();")
 
+
+# Patch 38: read the clock only on sampled GPFIFO command buffers.
+# Patch 13 samples one command buffer in 64 but still called Stopwatch.GetTimestamp() on
+# every buffer for its five-second window check (~50,000 calls/s on the GPU thread in
+# Build 112 logs). Check the window only when a buffer is sampled; reports still cover
+# about five seconds.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs",
+    """                long now = Stopwatch.GetTimestamp();
+
+                if (_diagnosticWindowStart == 0)
+                {""",
+    """                long now = sample ? Stopwatch.GetTimestamp() : 0;
+
+                if (!sample)
+                {
+                    // Unsampled buffer: no clock read and no window check on the GPU thread.
+                }
+                else if (_diagnosticWindowStart == 0)
+                {"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs", "long now = sample ? Stopwatch.GetTimestamp() : 0;")
+
