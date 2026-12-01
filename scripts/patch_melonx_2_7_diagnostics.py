@@ -2229,3 +2229,21 @@ replace_once(
 
 assert_contains("src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs", "long now = sample ? Stopwatch.GetTimestamp() : 0;")
 
+
+# Patch 39: compress MoltenVK pipeline-cache shader source (LZFSE).
+# MoltenVK pipeline caches hold translated MSL source for every pipeline; Build 117/118
+# logs show ~300 KB per pipeline, so BOTW's startup set (~200 MiB per shard, ~1 GB total)
+# never fits the 160 MiB snapshot window and shards fill at 320 MiB within minutes.
+# The bundled MoltenVK supports MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM (1 = LZFSE), which
+# MeloNX ships commented out. Compressed MSL is several times smaller in memory and on
+# disk, so far more pipelines fit the same windows. Applies to every game.
+replace_once(
+    "src/MeloNX/MeloNX/UI/MeloNXApp.swift",
+    """   //  EnvironmentVariable(string: "MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM", value: "1"),""",
+    """    // LZFSE-compress translated MSL held in MoltenVK pipeline caches (memory and snapshots).
+    EnvironmentVariable(string: "MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM", value: "1"),"""
+)
+
+assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", 'EnvironmentVariable(string: "MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM", value: "1"),')
+assert_absent("src/MeloNX/MeloNX/UI/MeloNXApp.swift", '//  EnvironmentVariable(string: "MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM"')
+

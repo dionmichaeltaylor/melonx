@@ -64,6 +64,7 @@ jobs:
           grep -q 'public void FlushPipelineManifestsIfDue()' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'public void CheckpointMainCacheIfDue()' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'long now = sample ? Stopwatch.GetTimestamp() : 0;' source/src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs
+          grep -q '^    EnvironmentVariable(string: "MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM", value: "1"),' source/src/MeloNX/MeloNX/UI/MeloNXApp.swift
           grep -q 'if (_workerStates\[preferredIndex\].Full)' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'size > state.Budget \* RecycleThresholdMultiplier' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'recycle-threshold=' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
