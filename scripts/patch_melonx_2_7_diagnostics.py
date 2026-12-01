@@ -1924,3 +1924,45 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "private static void RaiseToNormal(Thread thread)")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "ThreadPriority basePriority = Thread.CurrentThread.Priority;")
 
+
+# Patch 35: keep cache checkpoints off the demand lanes.
+# A checkpoint serializes and writes up to 160 MiB (300-700 ms in Build 116-119 logs)
+# on whichever thread created the pipeline, while holding that shard's lock. On a demand
+# lane that delays the pipeline the GPU thread is waiting for. Demand threads now only
+# run Maintain() once a shard is estimated past its persistence window, where it can
+# mark the shard full but never saves; the speculative worker does the checkpoints.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "            private void WorkerLoop(int workerIndex, bool demandOnly)\n            {\n",
+    "            private void WorkerLoop(int workerIndex, bool demandOnly)\n            {\n"
+    "                IsDemandCompileThread = demandOnly;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "        private const int PipelineDemandWorkerCount = 2;\n",
+    "        private const int PipelineDemandWorkerCount = 2;\n\n"
+    "        [ThreadStatic]\n"
+    "        internal static bool IsDemandCompileThread;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            state.PipelineCount++;
+
+            Maintain(state, force: false);""",
+    """            state.PipelineCount++;
+
+            // Checkpoints belong on the speculative worker. A demand lane only runs Maintain()
+            // past the persistence window, where it can mark the shard full but never saves.
+            if (BackgroundCompilationScheduler.IsDemandCompileThread &&
+                state.EstimatedBytes <= state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)
+            {
+                return;
+            }
+
+            Maintain(state, force: false);"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "internal static bool IsDemandCompileThread;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "IsDemandCompileThread = demandOnly;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "if (BackgroundCompilationScheduler.IsDemandCompileThread &&")
+
