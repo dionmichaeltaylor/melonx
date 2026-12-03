@@ -2704,3 +2704,71 @@ assert_contains("src/MeloNX/MeloNX/UI/Emulation/PerformanceDisplay/PerformanceOv
 assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "ProcessInfo.thermalStateDidChangeNotification")
 assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "DIAGNOSTICS: thermal state at game start")
 
+
+# Patch 45: fix device-sensor motion axes in landscape.
+# When motion comes from the iPhone/iPad itself, remapToSwitchCoords() handles portrait
+# upside-down by first rotating the device axes into screen axes and then applying the
+# portrait mapping (x, z, -y). The two landscape cases only rotated within the screen
+# plane and skipped that second step, so tilt landed on the wrong Switch axis (and left
+# and right landscape were swapped relative to UIDeviceOrientation). Derive landscape the
+# same way as upside-down:
+#   landscapeLeft  (device top to the left):  screen = (-y, x, z) -> (-y, z, -x)
+#   landscapeRight (device top to the right): screen = (y, -x, z) -> (y, z, x)
+# "Fixed Landscape Motion" (default on) can switch back to the old mapping.
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift",
+    """            self.motionManager.deviceMotionUpdateInterval = 1.0 / 60.0 // 60Hz
+""",
+    """            self.motionManager.deviceMotionUpdateInterval = 1.0 / 60.0 // 60Hz
+            let landscapeFix: Bool = NativeSettingsManager.shared.setting(forKey: "motionLandscapeFix", default: true).value
+            NSLog("%@", "DIAGNOSTICS: device motion landscape fix \\(landscapeFix ? "on" : "off").")
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift",
+    "                let (mappedAccel, mappedGyro) = self.remapToSwitchCoords(accel: rawAccel, gyro: rawGyro)\n",
+    "                let (mappedAccel, mappedGyro) = self.remapToSwitchCoords(accel: rawAccel, gyro: rawGyro, landscapeFix: landscapeFix)\n"
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift",
+    """    private func remapToSwitchCoords(accel: SIMD3<Float>, gyro: SIMD3<Float>) -> (SIMD3<Float>, SIMD3<Float>) {
+        let orientation = currentMotionOrientation()
+        
+        var finalAccel: SIMD3<Float>
+        var finalGyro: SIMD3<Float>
+        
+        switch orientation {
+        case .landscapeLeft:""",
+    """    private func remapToSwitchCoords(accel: SIMD3<Float>, gyro: SIMD3<Float>, landscapeFix: Bool) -> (SIMD3<Float>, SIMD3<Float>) {
+        let orientation = currentMotionOrientation()
+        
+        var finalAccel: SIMD3<Float>
+        var finalGyro: SIMD3<Float>
+        
+        switch orientation {
+        case .landscapeLeft where landscapeFix:
+            // Device top to the left: screen axes are (-y, x, z); then the portrait mapping (x, z, -y).
+            finalAccel = SIMD3<Float>(-accel.y, accel.z, -accel.x)
+            finalGyro = SIMD3<Float>(-gyro.y, gyro.z, -gyro.x)
+        case .landscapeRight where landscapeFix:
+            // Device top to the right: screen axes are (y, -x, z); then the portrait mapping (x, z, -y).
+            finalAccel = SIMD3<Float>(accel.y, accel.z, accel.x)
+            finalGyro = SIMD3<Float>(gyro.y, gyro.z, gyro.x)
+        case .landscapeLeft:"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                                info: "Extra GPU synchronisation when textures are copied back for the game to read. Turn OFF to test whether it causes white water in Breath of the Wild. Applies to the next game launch.")
+""",
+    """                                info: "Extra GPU synchronisation when textures are copied back for the game to read. Turn OFF to test whether it causes white water in Breath of the Wild. Applies to the next game launch.")
+
+                NativeToggleRow("Fixed Landscape Motion", icon: "gyroscope",
+                                isOn: nativeSettingsManager.motionLandscapeFix(true).projectedValue,
+                                info: "Corrects motion-control directions when the iPhone or iPad's own sensors are used in landscape. Turn OFF to go back to the old mapping. Applies to the next game launch.")
+"""
+)
+
+assert_contains("src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift", "case .landscapeLeft where landscapeFix:")
+assert_contains("src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift", "landscapeFix: landscapeFix)")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "motionLandscapeFix(true).projectedValue")
+
