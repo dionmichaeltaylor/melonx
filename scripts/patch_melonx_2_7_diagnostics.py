@@ -3311,3 +3311,152 @@ assert_contains("src/Ryujinx.Graphics.Gpu/Engine/Threed/StateUpdater.cs", "GpuTh
 assert_contains("src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs", "GpuThreadProfiler.Report(")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalGpuProfile(false).projectedValue")
 
+# Patch 49: View + Menu together open the pause menu.
+# iOS 26 opens its Game Overlay on a controller Home press regardless of
+# preferredSystemGestureState, so the Home/Xbox trigger also brings up the system overlay.
+# With "View + Menu Opens Menu" on (default), pressing the two small buttons together opens
+# MeloNX's pause menu. A lone View or Menu press is held back 0.12 s: if the other follows,
+# the game never sees either; otherwise it is forwarded (a quick tap as a 50 ms press).
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/NativeController.swift",
+    "    private var menuHandler: ((MenuInput) -> Void)?\n",
+    "    private var menuHandler: ((MenuInput) -> Void)?\n"
+    "    \n"
+    "    private var comboMenuHeld = false\n"
+    "    private var comboViewHeld = false\n"
+    "    private var comboActive = false\n"
+    "    private var comboDeferred: [PhysicalInput: DispatchWorkItem] = [:]\n"
+    "    private var comboForwarded: [PhysicalInput: [VirtualControllerButton]] = [:]\n"
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/NativeController.swift",
+    "        let guideOpensMenu: Bool = NativeSettingsManager.shared.setting(forKey: \"guideOpensMenu\", default: true).value\n",
+    "        let guideOpensMenu: Bool = NativeSettingsManager.shared.setting(forKey: \"guideOpensMenu\", default: true).value\n"
+    "        let comboOpensMenu: Bool = NativeSettingsManager.shared.setting(forKey: \"comboOpensMenu\", default: true).value\n"
+    "        \n"
+    "        inputQueue.async { [weak self] in self?.resetMenuCombo() }\n"
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/NativeController.swift",
+    "                continue\n"
+    "            }\n"
+    "            \n"
+    "            let threshold = mapping.triggerThreshold\n",
+    "                continue\n"
+    "            }\n"
+    "            \n"
+    "            if comboOpensMenu, input == .menu || input == .options {\n"
+    "                element.valueChangedHandler = { [weak self] _, _, pressed in\n"
+    "                    self?.handleMenuCombo(input, isDown: pressed, targets: targets)\n"
+    "                }\n"
+    "                \n"
+    "                continue\n"
+    "            }\n"
+    "            \n"
+    "            let threshold = mapping.triggerThreshold\n"
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/NativeController.swift",
+    "    private func installStickHandlers(_ mapping: ControllerMapping) {\n",
+    """    private func resetMenuCombo() {
+        comboDeferred.values.forEach { $0.cancel() }
+        comboDeferred.removeAll()
+        comboForwarded.removeAll()
+        comboMenuHeld = false
+        comboViewHeld = false
+        comboActive = false
+    }
+    
+    /// View + Menu together open MeloNX's pause menu. A lone press is held back briefly so a
+    /// combo never reaches the game; if the other button does not follow, it is forwarded.
+    private func handleMenuCombo(_ input: PhysicalInput, isDown: Bool, targets: [VirtualControllerButton]) {
+        let wasHeld = input == .menu ? comboMenuHeld : comboViewHeld
+        
+        guard wasHeld != isDown else { return }
+        
+        let otherHeld = input == .menu ? comboViewHeld : comboMenuHeld
+        
+        if input == .menu {
+            comboMenuHeld = isDown
+        } else {
+            comboViewHeld = isDown
+        }
+        
+        if isDown {
+            if otherHeld {
+                comboActive = true
+                comboDeferred.values.forEach { $0.cancel() }
+                comboDeferred.removeAll()
+                
+                for forwardedTargets in comboForwarded.values {
+                    for target in forwardedTargets {
+                        setButtonState(0, for: target)
+                    }
+                }
+                
+                comboForwarded.removeAll()
+                
+                Task { @MainActor in GuideMenuState.shared.isPresented.toggle() }
+                
+                return
+            }
+            
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, !self.comboActive else { return }
+                
+                self.comboDeferred[input] = nil
+                self.comboForwarded[input] = targets
+                
+                for target in targets {
+                    self.setButtonState(1, for: target)
+                }
+            }
+            
+            comboDeferred[input] = item
+            inputQueue.asyncAfter(deadline: .now() + 0.12, execute: item)
+        } else {
+            if let item = comboDeferred.removeValue(forKey: input) {
+                item.cancel()
+                
+                if !comboActive {
+                    // A quick tap: deliver it to the game as a short press.
+                    for target in targets {
+                        setButtonState(1, for: target)
+                    }
+                    
+                    inputQueue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                        for target in targets {
+                            self?.setButtonState(0, for: target)
+                        }
+                    }
+                }
+            } else if comboForwarded.removeValue(forKey: input) != nil {
+                for target in targets {
+                    setButtonState(0, for: target)
+                }
+            }
+            
+            if !comboMenuHeld && !comboViewHeld {
+                comboActive = false
+            }
+        }
+    }
+    
+    private func installStickHandlers(_ mapping: ControllerMapping) {
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                                info: "The controller's Home or Xbox button pauses the game and opens a menu you can drive with the controller (Resume, Exit to Library). Turn OFF to send it to the game as the Switch HOME button. Reconnect the controller or relaunch the game after changing it.")
+""",
+    """                                info: "The controller's Home or Xbox button pauses the game and opens a menu you can drive with the controller (Resume, Exit to Library). Turn OFF to send it to the game as the Switch HOME button. Reconnect the controller or relaunch the game after changing it.")
+
+                NativeToggleRow("View + Menu Opens Menu", icon: "rectangle.on.rectangle",
+                                isOn: nativeSettingsManager.comboOpensMenu(true).projectedValue,
+                                info: "Pressing the two small buttons (View and Menu, or - and +) together opens the same pause menu, without the iOS Game Overlay that the Home button also triggers. A lone press reaches the game about 0.1 s later. Relaunch the game after changing it.")
+"""
+)
+
+assert_contains("src/MeloNX/MeloNX/Core/Controllers/NativeController.swift", "private func handleMenuCombo(_ input: PhysicalInput, isDown: Bool, targets: [VirtualControllerButton])")
+assert_contains("src/MeloNX/MeloNX/Core/Controllers/NativeController.swift", "if comboOpensMenu, input == .menu || input == .options {")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "comboOpensMenu(true).projectedValue")
