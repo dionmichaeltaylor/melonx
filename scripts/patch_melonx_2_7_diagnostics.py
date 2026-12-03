@@ -3658,3 +3658,194 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "texture-commit detail:")
 assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs", "GpuThreadProfiler.Count(GpuThreadProfiler.SlowLookups);")
 assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureManager.cs", "GpuThreadProfiler.End(GpuThreadProfiler.TextureRenderTargets, profileRenderTargets);")
+
+# Patch 51: controller-first TV library (toggle "TV Library", default off).
+# The external display shows AirplayView, a cover carousel with no game titles or button
+# hints. With "TV Library" on it shows TVLibraryView instead: large covers in a row, the
+# selected game's title, developer and version, and an on-screen control hint; D-pad, sticks
+# or bumpers choose and A starts the game (MeloNX's existing .menuNavigation input). With the
+# toggle off AirplayView renders exactly as before. The log records the setting at game start.
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/AirplayView.swift",
+    """    var body: some View {
+        Group {
+            switch nativeSettingsManager.airplayCard(CardType.carousel).value {""",
+    """    var body: some View {
+        Group {
+            if (nativeSettingsManager.tvLibraryMode(false).value as Bool) {
+                TVLibraryView()
+            } else {
+            switch nativeSettingsManager.airplayCard(CardType.carousel).value {"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/AirplayView.swift",
+    """                .modifier(HiddenScrollBackground())
+                .themedBackground()
+            }
+        }
+    }
+    
+    private var carousel: some View {""",
+    """                .modifier(HiddenScrollBackground())
+                .themedBackground()
+            }
+            }
+        }
+    }
+    
+    private var carousel: some View {"""
+)
+_air = ROOT / "src/MeloNX/MeloNX/UI/Main/AirplayView.swift"
+_air_text = _air.read_text(encoding="utf-8")
+if "struct TVLibraryView" in _air_text:
+    raise SystemExit("TVLibraryView already present")
+_air.write_text(_air_text.rstrip("\n") + """
+
+
+/// Controller-first library for the TV (external display). Shown instead of the AirPlay
+/// carousel when the "TV Library" setting is on.
+struct TVLibraryView: View {
+    @EnvironmentObject var ryujinxController: RyujinxController
+    @State private var selectedIndex: Int = 0
+
+    var body: some View {
+        let games = ryujinxController.games
+
+        ZStack {
+            Color.black
+                .ignoresSafeArea()
+
+            if games.isEmpty {
+                Text("No games found")
+                    .font(.title)
+                    .foregroundColor(.white.opacity(0.7))
+            } else {
+                let index = min(selectedIndex, games.count - 1)
+                let game = games[index]
+
+                VStack(spacing: 28) {
+                    Spacer()
+
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 36) {
+                                ForEach(Array(games.enumerated()), id: \\.offset) { offset, item in
+                                    TVLibraryTile(game: item, isSelected: offset == index)
+                                        .id(offset)
+                                        .onTapGesture {
+                                            selectedIndex = offset
+                                        }
+                                }
+                            }
+                            .padding(.horizontal, 120)
+                            .padding(.vertical, 40)
+                        }
+                        .onChange(of: selectedIndex) { newValue in
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo(newValue, anchor: .center)
+                            }
+                        }
+                    }
+
+                    VStack(spacing: 8) {
+                        Text(game.titleName)
+                            .font(.system(size: 44, weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+
+                        Text(game.developer + "  ·  v" + game.version)
+                            .font(.title3)
+                            .foregroundColor(.white.opacity(0.65))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 60)
+
+                    Spacer()
+
+                    Text("◀ ▶  Choose      A  Play")
+                        .font(.title3.weight(.semibold))
+                        .foregroundColor(.white.opacity(0.75))
+                        .padding(.bottom, 36)
+                }
+            }
+        }
+        .menuNavigation { event in
+            navigate(event)
+        }
+    }
+
+    private func navigate(_ event: MenuNavigation) {
+        let count = ryujinxController.games.count
+
+        guard count > 0 else { return }
+
+        switch event {
+        case .left:
+            selectedIndex = max(0, min(selectedIndex, count - 1) - 1)
+        case .right:
+            selectedIndex = min(count - 1, selectedIndex + 1)
+        case .confirm:
+            let game = ryujinxController.games[min(selectedIndex, count - 1)]
+
+            DispatchQueue.main.async {
+                ryujinxController.startGame(game)
+            }
+        case .up, .down, .cancel:
+            break
+        }
+    }
+}
+
+private struct TVLibraryTile: View {
+    let game: GameInfo
+    let isSelected: Bool
+
+    var body: some View {
+        Group {
+            if let icon = game.icon {
+                Image(uiImage: icon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                Image(systemName: "gamecontroller")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .padding(60)
+                    .foregroundColor(.white.opacity(0.6))
+            }
+        }
+        .frame(width: 260, height: 260)
+        .background(Color.white.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 24))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24)
+                .stroke(isSelected ? Color.white : Color.clear, lineWidth: 6)
+        )
+        .scaleEffect(isSelected ? 1.12 : 0.9)
+        .opacity(isSelected ? 1 : 0.6)
+        .animation(.easeOut(duration: 0.15), value: isSelected)
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        NSLog("%@", "DIAGNOSTICS: thermal state at game start: \\(thermalStateName(ProcessInfo.processInfo.thermalState)).")
+""",
+    """        NSLog("%@", "DIAGNOSTICS: thermal state at game start: \\(thermalStateName(ProcessInfo.processInfo.thermalState)).")
+        NSLog("%@", "DIAGNOSTICS: TV library \\((nativeSettingsManager.tvLibraryMode(false).value as Bool) ? "on" : "off").")
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("TV Library", icon: "tv",
+                                isOn: nativeSettingsManager.tvLibraryMode(false).projectedValue,
+                                info: "On the TV or external display, shows a controller-first library with large covers, game titles and button hints instead of the AirPlay carousel. Choose with the D-pad and start with A. Takes effect immediately.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/MeloNX/MeloNX/UI/Main/AirplayView.swift", "struct TVLibraryView: View")
+assert_contains("src/MeloNX/MeloNX/UI/Main/AirplayView.swift", "if (nativeSettingsManager.tvLibraryMode(false).value as Bool) {")
+assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "DIAGNOSTICS: TV library")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "tvLibraryMode(false).projectedValue")
