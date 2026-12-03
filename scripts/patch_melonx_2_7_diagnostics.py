@@ -3460,3 +3460,201 @@ replace_once(
 assert_contains("src/MeloNX/MeloNX/Core/Controllers/NativeController.swift", "private func handleMenuCombo(_ input: PhysicalInput, isDown: Bool, targets: [VirtualControllerButton])")
 assert_contains("src/MeloNX/MeloNX/Core/Controllers/NativeController.swift", "if comboOpensMenu, input == .menu || input == .options {")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "comboOpensMenu(true).projectedValue")
+
+# Patch 50: break the texture-commit profile into its parts (diagnostics, off by default).
+# Build 127 showed texture binding commits are ~60% of state-update time in Age of Calamity
+# battles (120-150 ms/s at 30-40k draws/s). Under the same "GPU-Thread Profiling" toggle,
+# graphics texture commits are now split into pool checks, the per-stage binding loop,
+# render-scale updates and render-target updates, and the loop counts fast-path hits,
+# slow lookups, texture-array bindings and draws where a pool change forced full lookups.
+(ROOT / "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs").write_text("""using System;
+using System.Diagnostics;
+
+namespace Ryujinx.Graphics.Gpu
+{
+    /// <summary>
+    /// Experimental GPU-thread profiler. Accumulates time per category on the GPU thread and
+    /// reports it with the GPFIFO diagnostics. Controlled by MELONX_GPU_PROFILE (default off).
+    /// </summary>
+    static class GpuThreadProfiler
+    {
+        public const int StateUpdate = 0;
+        public const int ShaderLookup = 1;
+        public const int TextureCommit = 2;
+        public const int BufferCommit = 3;
+        public const int TexturePools = 4;
+        public const int TextureBindings = 5;
+        public const int TextureRenderScale = 6;
+        public const int TextureRenderTargets = 7;
+        private const int CategoryCount = 8;
+
+        public const int FastHits = 0;
+        public const int SlowLookups = 1;
+        public const int PoolModifiedDraws = 2;
+        public const int ArrayBindings = 3;
+        private const int CounterCount = 4;
+
+        private static readonly long[] _ticks = new long[CategoryCount];
+        private static readonly long[] _counts = new long[CategoryCount];
+        private static readonly long[] _counters = new long[CounterCount];
+
+        public static bool Enabled { get; private set; }
+
+        public static void Configure()
+        {
+            Enabled = Environment.GetEnvironmentVariable("MELONX_GPU_PROFILE") == "1";
+            Array.Clear(_ticks);
+            Array.Clear(_counts);
+            Array.Clear(_counters);
+        }
+
+        public static long Begin()
+        {
+            return Enabled ? Stopwatch.GetTimestamp() : 0;
+        }
+
+        public static void End(int category, long start)
+        {
+            if (start != 0)
+            {
+                _ticks[category] += Stopwatch.GetTimestamp() - start;
+                _counts[category]++;
+            }
+        }
+
+        public static void Count(int counter)
+        {
+            if (Enabled)
+            {
+                _counters[counter]++;
+            }
+        }
+
+        public static string Report(double windowSeconds)
+        {
+            double seconds = Math.Max(windowSeconds, 0.001);
+            double Ms(int category) => _ticks[category] * 1000.0 / Stopwatch.Frequency / seconds;
+            double PerSecond(int counter) => _counters[counter] / seconds;
+
+            double state = Ms(StateUpdate);
+            double shader = Ms(ShaderLookup);
+            double texture = Ms(TextureCommit);
+            double buffer = Ms(BufferCommit);
+
+            string report =
+                $"DIAGNOSTICS: GPU-thread profile (ms per second) state-update={state:F1} [shader-lookup={shader:F1}, texture-commit={texture:F1}, buffer-commit={buffer:F1}, other={Math.Max(0, state - shader - texture - buffer):F1}], " +
+                $"updates/s={_counts[StateUpdate] / seconds:F0}; " +
+                $"texture-commit detail: pools={Ms(TexturePools):F1}, bindings={Ms(TextureBindings):F1}, render-scale={Ms(TextureRenderScale):F1}, render-targets={Ms(TextureRenderTargets):F1}; " +
+                $"per second: fast-hits={PerSecond(FastHits):F0}, slow-lookups={PerSecond(SlowLookups):F0}, pool-modified-draws={PerSecond(PoolModifiedDraws):F0}, array-bindings={PerSecond(ArrayBindings):F0}.";
+
+            Array.Clear(_ticks);
+            Array.Clear(_counts);
+            Array.Clear(_counters);
+
+            return report;
+        }
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """        public bool CommitBindings(ShaderSpecializationState specState)
+        {
+            (TexturePool texturePool, SamplerPool samplerPool) = GetPools();
+""",
+    """        public bool CommitBindings(ShaderSpecializationState specState)
+        {
+            long profilePools = _isCompute ? 0 : GpuThreadProfiler.Begin();
+
+            (TexturePool texturePool, SamplerPool samplerPool) = GetPools();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """            bool specStateMatches = true;
+
+            if (_isCompute)""",
+    """            GpuThreadProfiler.End(GpuThreadProfiler.TexturePools, profilePools);
+
+            if (poolModified && !_isCompute)
+            {
+                GpuThreadProfiler.Count(GpuThreadProfiler.PoolModifiedDraws);
+            }
+
+            long profileBindings = _isCompute ? 0 : GpuThreadProfiler.Begin();
+
+            bool specStateMatches = true;
+
+            if (_isCompute)"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """            CommitRenderScale();
+
+            return specStateMatches;""",
+    """            GpuThreadProfiler.End(GpuThreadProfiler.TextureBindings, profileBindings);
+
+            long profileRenderScale = _isCompute ? 0 : GpuThreadProfiler.Begin();
+
+            CommitRenderScale();
+
+            GpuThreadProfiler.End(GpuThreadProfiler.TextureRenderScale, profileRenderScale);
+
+            return specStateMatches;"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """                    // The texture is already bound.
+                    state.CachedTexture.SynchronizeMemory();
+
+                    if ((usageFlags & TextureUsageFlags.NeedsScaleValue) != 0 &&
+                        UpdateScale(state.CachedTexture, usageFlags, index, stage))""",
+    """                    // The texture is already bound.
+                    if (!_isCompute)
+                    {
+                        GpuThreadProfiler.Count(GpuThreadProfiler.FastHits);
+                    }
+
+                    state.CachedTexture.SynchronizeMemory();
+
+                    if ((usageFlags & TextureUsageFlags.NeedsScaleValue) != 0 &&
+                        UpdateScale(state.CachedTexture, usageFlags, index, stage))"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """                state.TextureHandle = textureId;
+                state.SamplerHandle = samplerId;
+""",
+    """                if (!_isCompute)
+                {
+                    GpuThreadProfiler.Count(GpuThreadProfiler.SlowLookups);
+                }
+
+                state.TextureHandle = textureId;
+                state.SamplerHandle = samplerId;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """                    _bindingsArrayCache.UpdateTextureArray(""",
+    """                    if (!_isCompute)
+                    {
+                        GpuThreadProfiler.Count(GpuThreadProfiler.ArrayBindings);
+                    }
+
+                    _bindingsArrayCache.UpdateTextureArray("""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureManager.cs",
+    "            scaleMismatch = UpdateRenderTargets();\n",
+    """            long profileRenderTargets = GpuThreadProfiler.Begin();
+
+            scaleMismatch = UpdateRenderTargets();
+
+            GpuThreadProfiler.End(GpuThreadProfiler.TextureRenderTargets, profileRenderTargets);
+"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "texture-commit detail:")
+assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs", "GpuThreadProfiler.Count(GpuThreadProfiler.SlowLookups);")
+assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureManager.cs", "GpuThreadProfiler.End(GpuThreadProfiler.TextureRenderTargets, profileRenderTargets);")
