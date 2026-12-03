@@ -3849,3 +3849,142 @@ assert_contains("src/MeloNX/MeloNX/UI/Main/AirplayView.swift", "struct TVLibrary
 assert_contains("src/MeloNX/MeloNX/UI/Main/AirplayView.swift", "if (nativeSettingsManager.tvLibraryMode(false).value as Bool) {")
 assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "DIAGNOSTICS: TV library")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "tvLibraryMode(false).projectedValue")
+
+# Patch 52: time the texture-binding paths (toggle "Texture Path Timing", default off).
+# Patch 50 splits texture commits into pools / bindings / render scale / render targets and
+# counts fast hits and slow lookups, but does not time the two binding paths. Without a
+# device log isolating the hotspot, gather that evidence instead of guessing at a fix: with
+# this toggle on, slow-path lookups (changed handles) and the fast path's per-texture memory
+# synchronisation are timed separately; the remainder of the binding loop is reported as
+# handle reads and checks. The toggle also enables the profile report on its own. A startup
+# line logs both profiling flags. With it off, nothing is timed beyond the base profiler.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    "using System;\nusing System.Diagnostics;\n",
+    "using Ryujinx.Common.Logging;\nusing System;\nusing System.Diagnostics;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    "        public const int TextureRenderTargets = 7;\n        private const int CategoryCount = 8;\n",
+    "        public const int TextureRenderTargets = 7;\n"
+    "        public const int TextureSlowLookup = 8;\n"
+    "        public const int TextureFastSync = 9;\n"
+    "        private const int CategoryCount = 10;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public static bool Enabled { get; private set; }
+
+        public static void Configure()
+        {
+            Enabled = Environment.GetEnvironmentVariable("MELONX_GPU_PROFILE") == "1";
+""",
+    """        public static bool Enabled { get; private set; }
+
+        public static bool DetailEnabled { get; private set; }
+
+        public static void Configure()
+        {
+            bool profile = Environment.GetEnvironmentVariable("MELONX_GPU_PROFILE") == "1";
+            DetailEnabled = Environment.GetEnvironmentVariable("MELONX_TEXTURE_PATH_PROFILE") == "1";
+            Enabled = profile || DetailEnabled;
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: GPU profiling flags gpu-thread-profile={profile}, texture-path-timing={DetailEnabled}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public static void End(int category, long start)""",
+    """        public static long BeginDetail()
+        {
+            return DetailEnabled ? Stopwatch.GetTimestamp() : 0;
+        }
+
+        public static void End(int category, long start)"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """                $"per second: fast-hits={PerSecond(FastHits):F0}, slow-lookups={PerSecond(SlowLookups):F0}, pool-modified-draws={PerSecond(PoolModifiedDraws):F0}, array-bindings={PerSecond(ArrayBindings):F0}.";
+""",
+    """                $"per second: fast-hits={PerSecond(FastHits):F0}, slow-lookups={PerSecond(SlowLookups):F0}, pool-modified-draws={PerSecond(PoolModifiedDraws):F0}, array-bindings={PerSecond(ArrayBindings):F0}.";
+
+            if (DetailEnabled)
+            {
+                double bindings = Ms(TextureBindings);
+                double slowLookup = Ms(TextureSlowLookup);
+                double fastSync = Ms(TextureFastSync);
+
+                report += $" Texture path timing (ms per second): slow-lookups={slowLookup:F1}, fast-path-sync={fastSync:F1}, handle-reads-and-checks={Math.Max(0, bindings - slowLookup - fastSync):F1}.";
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """                    if (!_isCompute)
+                    {
+                        GpuThreadProfiler.Count(GpuThreadProfiler.FastHits);
+                    }
+
+                    state.CachedTexture.SynchronizeMemory();
+""",
+    """                    if (!_isCompute)
+                    {
+                        GpuThreadProfiler.Count(GpuThreadProfiler.FastHits);
+                    }
+
+                    long profileFastSync = _isCompute ? 0 : GpuThreadProfiler.BeginDetail();
+
+                    state.CachedTexture.SynchronizeMemory();
+
+                    GpuThreadProfiler.End(GpuThreadProfiler.TextureFastSync, profileFastSync);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """                if (!_isCompute)
+                {
+                    GpuThreadProfiler.Count(GpuThreadProfiler.SlowLookups);
+                }
+""",
+    """                if (!_isCompute)
+                {
+                    GpuThreadProfiler.Count(GpuThreadProfiler.SlowLookups);
+                }
+
+                long profileSlowLookup = _isCompute ? 0 : GpuThreadProfiler.BeginDetail();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """                    state.CachedSampler = sampler;
+                    state.InvalidatedSequence = texture?.InvalidatedSequence ?? 0;
+                }
+""",
+    """                    state.CachedSampler = sampler;
+                    state.InvalidatedSequence = texture?.InvalidatedSequence ?? 0;
+                }
+
+                GpuThreadProfiler.End(GpuThreadProfiler.TextureSlowLookup, profileSlowLookup);
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_GPU_PROFILE", (nativeSettingsManager.experimentalGpuProfile(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_GPU_PROFILE", (nativeSettingsManager.experimentalGpuProfile(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_TEXTURE_PATH_PROFILE", (nativeSettingsManager.experimentalTexturePathProfile(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Texture Path Timing", icon: "stopwatch",
+                                isOn: nativeSettingsManager.experimentalTexturePathProfile(false).projectedValue,
+                                info: "Diagnostics only: also times texture-binding lookups and per-texture memory syncs, and turns on the GPU-thread profile report. Adds overhead; leave OFF for normal play. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "DIAGNOSTICS: GPU profiling flags")
+assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs", "GpuThreadProfiler.End(GpuThreadProfiler.TextureSlowLookup, profileSlowLookup);")
+assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs", "GpuThreadProfiler.End(GpuThreadProfiler.TextureFastSync, profileFastSync);")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalTexturePathProfile(false).projectedValue")
