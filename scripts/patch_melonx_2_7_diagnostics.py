@@ -2327,3 +2327,65 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "DIAGNOSTICS: loading phase ended after")
 assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "BackgroundCompilationScheduler.EndLoadingPhase();")
 
+
+# Patch 41: in-app experimental toggles.
+# Settings > Graphics > Experimental Performance gets switches that set MELONX_* environment
+# variables before each game launch (the same mechanism as Metal Fast Math). The Vulkan
+# backend reads them when the renderer starts and logs the effective values, so one build
+# can compare a feature on and off. First toggle: all compile threads while loading
+# (Patch 40), default on.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """        public static bool LoadingPhase => _loadingPhase;
+""",
+    """        public static bool LoadingPhase => _loadingPhase;
+
+        public static bool LoadingParallelCompileEnabled { get; private set; } = true;
+
+        internal static bool ExperimentalFlag(string name, bool defaultValue)
+        {
+            string value = Environment.GetEnvironmentVariable(name);
+
+            return string.IsNullOrEmpty(value) ? defaultValue : value != "0";
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "            _loadingPhase = true;\n",
+    "            _loadingPhase = true;\n"
+    "            LoadingParallelCompileEnabled = ExperimentalFlag(\"MELONX_LOADING_PARALLEL_COMPILE\", true);\n"
+    "            Logger.Notice.PrintMsg(LogClass.Gpu, $\"DIAGNOSTICS: experimental flags loading-parallel-compile={LoadingParallelCompileEnabled}.\");\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "                if (node == null && (!demandOnly || _loadingPhase))",
+    "                if (node == null && (!demandOnly || (_loadingPhase && LoadingParallelCompileEnabled)))"
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_METAL_FAST_MATH", (nativeSettingsManager.metalFastMath(true).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_METAL_FAST_MATH", (nativeSettingsManager.metalFastMath(true).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_LOADING_PARALLEL_COMPILE", (nativeSettingsManager.experimentalLoadingParallelCompile(true).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                .pickerStyle(.menu)
+            } header: {
+                Text("Experimental Performance")""",
+    """                .pickerStyle(.menu)
+
+                NativeToggleRow("All Compile Threads While Loading", icon: "bolt.horizontal",
+                                isOn: nativeSettingsManager.experimentalLoadingParallelCompile(true).projectedValue,
+                                info: "Until the first frame appears, the threads reserved for urgent compiles also help load the shader cache, so games start sooner. Applies to the next game launch.")
+            } header: {
+                Text("Experimental Performance")"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "internal static bool ExperimentalFlag(string name, bool defaultValue)")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "(_loadingPhase && LoadingParallelCompileEnabled)")
+assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "MELONX_LOADING_PARALLEL_COMPILE")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalLoadingParallelCompile(true).projectedValue")
+
