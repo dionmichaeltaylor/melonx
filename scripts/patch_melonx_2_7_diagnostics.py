@@ -2965,3 +2965,118 @@ assert_contains("src/MeloNX/MeloNX/Core/Controllers/Menu/MenuNavigator.swift", "
 assert_contains("src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift", "final class GuideMenuState: ObservableObject")
 assert_contains("src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift", ".menuNavigation(isActive: guideMenu.isPresented)")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "guideOpensMenu(true).projectedValue")
+
+
+# Patch 47: prioritise the game's threads (Apple quality of service).
+# No emulator thread set an Apple QoS class, so the emulated CPU threads, the GPU thread
+# and the backend render thread ran at the default level, competing with background work
+# and liable to land on efficiency cores. BOTW is mostly limited by CPU emulation. With
+# "Prioritise Game Threads" on (default), each of those threads asks for user-interactive
+# QoS once, at its start; the log records the result per thread kind.
+(ROOT / "src/Ryujinx.Common/Utilities/GameThreadQos.cs").write_text("""using Ryujinx.Common.Logging;
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace Ryujinx.Common.Utilities
+{
+    /// <summary>
+    /// Experimental: asks Apple platforms to schedule the emulator's game-critical threads at
+    /// user-interactive quality of service. Controlled by MELONX_GAME_THREAD_QOS (default on).
+    /// </summary>
+    public static partial class GameThreadQos
+    {
+        private const int QosClassUserInteractive = 0x21;
+
+        [ThreadStatic]
+        private static bool _applied;
+
+        private static int _loggedKinds;
+
+        [LibraryImport("libc")]
+        private static partial int pthread_set_qos_class_self_np(int qosClass, int relativePriority);
+
+        public static void Apply(string kind)
+        {
+            if (_applied || !(OperatingSystem.IsIOS() || OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()))
+            {
+                return;
+            }
+
+            _applied = true;
+
+            if (Environment.GetEnvironmentVariable("MELONX_GAME_THREAD_QOS") == "0")
+            {
+                return;
+            }
+
+            int result = pthread_set_qos_class_self_np(QosClassUserInteractive, 0);
+
+            int bit = kind switch
+            {
+                "guest-cpu" => 1,
+                "gpu" => 2,
+                "render" => 4,
+                _ => 8,
+            };
+
+            if ((Interlocked.Or(ref _loggedKinds, bit) & bit) == 0)
+            {
+                Logger.Notice.Print(LogClass.Application, $"DIAGNOSTICS: game thread QoS user-interactive for {kind} thread ({(result == 0 ? "applied" : $"failed, error {result}")}).");
+            }
+        }
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/LightningJitCpuContext.cs",
+    """        public void Execute(IExecutionContext context, ulong address)
+        {
+            _translator.Execute((ExecutionContext)context, address);""",
+    """        public void Execute(IExecutionContext context, ulong address)
+        {
+            Ryujinx.Common.Utilities.GameThreadQos.Apply("guest-cpu");
+            _translator.Execute((ExecutionContext)context, address);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs",
+    """        public void RenderLoop()
+        {
+""",
+    """        public void RenderLoop()
+        {
+            Ryujinx.Common.Utilities.GameThreadQos.Apply("render");
+"""
+)
+replace_once(
+    "src/Ryujinx.Library/Window/WindowBase.cs",
+    """                Device.Gpu.SetGpuThread();
+""",
+    """                Device.Gpu.SetGpuThread();
+                Ryujinx.Common.Utilities.GameThreadQos.Apply("gpu");
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_READBACK_BARRIERS", (nativeSettingsManager.experimentalReadbackBarriers(true).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_READBACK_BARRIERS", (nativeSettingsManager.experimentalReadbackBarriers(true).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_GAME_THREAD_QOS", (nativeSettingsManager.experimentalGameThreadQos(true).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Prioritise Game Threads", icon: "cpu",
+                                isOn: nativeSettingsManager.experimentalGameThreadQos(true).projectedValue,
+                                info: "Asks iOS to schedule the emulated CPU, GPU and render threads as user-interactive work, favouring the fast cores. Can raise frame rates where the game is CPU-limited; the device may run warmer. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Common/Utilities/GameThreadQos.cs", "pthread_set_qos_class_self_np")
+assert_contains("src/Ryujinx.Cpu/LightningJit/LightningJitCpuContext.cs", "GameThreadQos.Apply(\"guest-cpu\");")
+assert_contains("src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs", "GameThreadQos.Apply(\"render\");")
+assert_contains("src/Ryujinx.Library/Window/WindowBase.cs", "GameThreadQos.Apply(\"gpu\");")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalGameThreadQos(true).projectedValue")
+

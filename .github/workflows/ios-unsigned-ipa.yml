@@ -86,6 +86,8 @@ jobs:
           grep -q 'case .landscapeLeft where landscapeFix:' source/src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift
           grep -q 'if input == .home, guideOpensMenu {' source/src/MeloNX/MeloNX/Core/Controllers/NativeController.swift
           grep -q 'final class GuideMenuState: ObservableObject' source/src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift
+          grep -q 'GameThreadQos.Apply("guest-cpu");' source/src/Ryujinx.Cpu/LightningJit/LightningJitCpuContext.cs
+          grep -q 'GameThreadQos.Apply("gpu");' source/src/Ryujinx.Library/Window/WindowBase.cs
           grep -q 'BackgroundCompilationScheduler.EndLoadingPhase();' source/src/Ryujinx.Graphics.Vulkan/Window.cs
           grep -q '_shaderQueue = new("Shader", 1, demandWorkerCount: 1, elevateLeadDemandWorker: false);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q '_pipelineQueue = new("Pipeline", 1, demandWorkerCount: PipelineDemandWorkerCount);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
