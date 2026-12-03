@@ -2247,3 +2247,83 @@ replace_once(
 assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", 'EnvironmentVariable(string: "MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM", value: "1"),')
 assert_absent("src/MeloNX/MeloNX/UI/MeloNXApp.swift", '//  EnvironmentVariable(string: "MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM"')
 
+
+# Patch 40: use every compile thread while the game is loading.
+# The shader-cache loader blocks on each cached program's base pipeline
+# (CheckProgramLink(blocking: true)) and expects up to 8 compiles in parallel, but
+# speculative work runs on a single Lowest-priority pipeline worker while both demand
+# lanes sit idle (nothing is demanded before the first frame). With Apple's Metal shader
+# cache cold (after a reboot or reinstall), Build 121 spent 5:55 loading 4,412 shaders.
+# Until the first frame is presented, demand-only workers also take speculative work;
+# from the first Present() they return to demanded work only.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """        [ThreadStatic]
+        internal static bool IsDemandCompileThread;
+""",
+    """        [ThreadStatic]
+        internal static bool IsDemandCompileThread;
+
+        private static volatile bool _loadingPhase;
+        private static long _loadingPhaseStart;
+
+        public static bool LoadingPhase => _loadingPhase;
+
+        /// <summary>
+        /// Called on every present; the first one ends the loading phase, after which
+        /// demand lanes only take demanded work again.
+        /// </summary>
+        public static void EndLoadingPhase()
+        {
+            if (!_loadingPhase)
+            {
+                return;
+            }
+
+            _loadingPhase = false;
+
+            Logger.Notice.PrintMsg(
+                LogClass.Gpu,
+                $"DIAGNOSTICS: loading phase ended after {Stopwatch.GetElapsedTime(Interlocked.Read(ref _loadingPhaseStart)).TotalSeconds:F1} s; demand lanes return to demanded work only.");
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "            _pipelineCacheManager = pipelineCacheManager;\n",
+    "            _pipelineCacheManager = pipelineCacheManager;\n"
+    "            Interlocked.Exchange(ref _loadingPhaseStart, Stopwatch.GetTimestamp());\n"
+    "            _loadingPhase = true;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                if (node == null && !demandOnly)
+                {
+                    node = _highPriorityQueue.First ?? _lowPriorityQueue.First;
+                }""",
+    """                // While the game loads nothing is demanded yet, so demand lanes help with
+                // the shader-cache load instead of idling.
+                if (node == null && (!demandOnly || _loadingPhase))
+                {
+                    node = _highPriorityQueue.First ?? _lowPriorityQueue.First;
+                }"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """        public unsafe override void Present(ITexture texture, ImageCrop crop, Action swapBuffersCallback)
+        {
+""",
+    """        public unsafe override void Present(ITexture texture, ImageCrop crop, Action swapBuffersCallback)
+        {
+            if (BackgroundCompilationScheduler.LoadingPhase)
+            {
+                BackgroundCompilationScheduler.EndLoadingPhase();
+            }
+
+"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "if (node == null && (!demandOnly || _loadingPhase))")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "DIAGNOSTICS: loading phase ended after")
+assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "BackgroundCompilationScheduler.EndLoadingPhase();")
+
