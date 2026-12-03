@@ -2772,3 +2772,196 @@ assert_contains("src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion
 assert_contains("src/MeloNX/MeloNX/Core/Controllers/Motion/BaseController+Motion.swift", "landscapeFix: landscapeFix)")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "motionLandscapeFix(true).projectedValue")
 
+# Patch 46: the controller's Home/Xbox button opens a controller-driven pause menu.
+# MeloNX's in-game menu is a touch-only pop-up. With "Home Button Opens Menu" on (default),
+# the Home/Xbox button no longer goes to the Switch HOME button; iOS is asked not to keep
+# it for its own gesture, and a press pauses the game and shows Resume / Exit to Library,
+# navigated with the D-pad and A, closed with B or Home. It uses MeloNX's existing
+# .menuNavigation modifier, so the game receives no input while the menu is open, and it
+# is drawn on the TV as well when an external display is connected.
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/NativeController.swift",
+    "    private func installButtonHandlers(_ mapping: ControllerMapping) {\n"
+    "        for input in PhysicalInput.allCases where input != .unbound {\n"
+    "            let targets = mapping.emulatedButtons(for: input)\n"
+    "            \n"
+    "            guard !targets.isEmpty, let element = buttonElement(for: input) else { continue }\n",
+    "    private func installButtonHandlers(_ mapping: ControllerMapping) {\n"
+    "        let guideOpensMenu: Bool = NativeSettingsManager.shared.setting(forKey: \"guideOpensMenu\", default: true).value\n"
+    "        \n"
+    "        for input in PhysicalInput.allCases where input != .unbound {\n"
+    "            let targets = mapping.emulatedButtons(for: input)\n"
+    "            \n"
+    "            guard !targets.isEmpty, let element = buttonElement(for: input) else { continue }\n"
+    "            \n"
+    "            if input == .home, guideOpensMenu {\n"
+    "                // Home/Xbox opens MeloNX's pause menu instead of pressing the Switch HOME button.\n"
+    "                element.preferredSystemGestureState = .disabled\n"
+    "                element.valueChangedHandler = { _, _, pressed in\n"
+    "                    guard pressed else { return }\n"
+    "                    \n"
+    "                    Task { @MainActor in GuideMenuState.shared.isPresented.toggle() }\n"
+    "                }\n"
+    "                \n"
+    "                continue\n"
+    "            }\n"
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/Menu/MenuNavigator.swift",
+    "        .B: .cancel,\n",
+    "        .B: .cancel,\n"
+    "        .guide: .cancel,\n"
+)
+
+_igc = ROOT / "src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift"
+_igc_text = _igc.read_text(encoding="utf-8")
+if "final class GuideMenuState" in _igc_text:
+    raise SystemExit("GuideMenuState already present")
+_igc.write_text(_igc_text.rstrip("\n") + """
+
+
+/// Pause menu opened by the controller's Home/Xbox button.
+final class GuideMenuState: ObservableObject {
+    static let shared = GuideMenuState()
+
+    @Published var isPresented = false
+    @Published var selection = 0
+
+    let items = ["Resume", "Exit to Library"]
+}
+
+struct GuideMenuOverlay: View {
+    @ObservedObject private var state: GuideMenuState = .shared
+    let onSelect: ((Int) -> Void)?
+
+    var body: some View {
+        if state.isPresented {
+            ZStack {
+                Color.black.opacity(0.55)
+                    .ignoresSafeArea()
+
+                VStack(spacing: 12) {
+                    Text("Paused")
+                        .font(.title2.bold())
+                        .foregroundColor(.white)
+
+                    ForEach(Array(state.items.enumerated()), id: \\.offset) { index, title in
+                        Text(title)
+                            .font(.title3)
+                            .foregroundColor(index == state.selection ? .black : .white)
+                            .frame(minWidth: 260)
+                            .padding(.vertical, 12)
+                            .background(index == state.selection ? Color.white : Color.white.opacity(0.12))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .onTapGesture {
+                                state.selection = index
+                                onSelect?(index)
+                            }
+                    }
+
+                    Text("A: select    B or Home: resume")
+                        .font(.footnote)
+                        .foregroundColor(.white.opacity(0.7))
+                }
+                .padding(28)
+                .background(Color.black.opacity(0.8))
+                .clipShape(RoundedRectangle(cornerRadius: 20))
+            }
+        }
+    }
+}
+""", encoding="utf-8")
+
+replace_once(
+    "src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift",
+    "    @State var isConnected = false\n",
+    """    @State var isConnected = false
+
+    @ObservedObject private var guideMenu: GuideMenuState = .shared
+    @State private var guideMenuWasPaused = false
+    @State private var guideMenuExiting = false
+
+    private func guideMenuPresentationChanged(_ presented: Bool) {
+        if presented {
+            guideMenuWasPaused = ryujinxController.isPaused
+            guideMenu.selection = 0
+            ryujinxController.isPaused = true
+        } else if !guideMenuExiting {
+            ryujinxController.isPaused = guideMenuWasPaused
+        }
+    }
+
+    private func handleGuideMenu(_ event: MenuNavigation) {
+        switch event {
+        case .up:
+            guideMenu.selection = max(0, guideMenu.selection - 1)
+        case .down:
+            guideMenu.selection = min(guideMenu.items.count - 1, guideMenu.selection + 1)
+        case .confirm:
+            activateGuideMenuItem(guideMenu.selection)
+        case .cancel:
+            guideMenu.isPresented = false
+        default:
+            break
+        }
+    }
+
+    private func activateGuideMenuItem(_ index: Int) {
+        guard index != 0 else {
+            guideMenu.isPresented = false
+            return
+        }
+
+        // Same path as the in-game menu's "Exit (Unstable)".
+        guideMenuExiting = true
+        guideMenu.isPresented = false
+        Ryujinx.stopEmulation()
+        Ryujinx.emulationView = nil
+        ryujinxController.isRunning = .stopped
+    }
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift",
+    "        if airplay { MetalViewRepresentable(showView: true).ignoresSafeArea().frame(maxWidth: .infinity, maxHeight: .infinity) } else {\n",
+    "        if airplay { MetalViewRepresentable(showView: true).ignoresSafeArea().frame(maxWidth: .infinity, maxHeight: .infinity).overlay { GuideMenuOverlay(onSelect: nil) } } else {\n"
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift",
+    """        Group {
+            emulationView()
+                .onAppear() {
+                    statisticsHandler.registerPush()
+""",
+    """        Group {
+            emulationView()
+                .overlay { GuideMenuOverlay(onSelect: { activateGuideMenuItem($0) }) }
+                .menuNavigation(isActive: guideMenu.isPresented) { event in
+                    handleGuideMenu(event)
+                }
+                .onChange(of: guideMenu.isPresented) { presented in
+                    guideMenuPresentationChanged(presented)
+                }
+                .onAppear() {
+                    guideMenu.isPresented = false
+                    guideMenuExiting = false
+                    statisticsHandler.registerPush()
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                                info: "Corrects motion-control directions when the iPhone or iPad's own sensors are used in landscape. Turn OFF to go back to the old mapping. Applies to the next game launch.")
+""",
+    """                                info: "Corrects motion-control directions when the iPhone or iPad's own sensors are used in landscape. Turn OFF to go back to the old mapping. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house",
+                                isOn: nativeSettingsManager.guideOpensMenu(true).projectedValue,
+                                info: "The controller's Home or Xbox button pauses the game and opens a menu you can drive with the controller (Resume, Exit to Library). Turn OFF to send it to the game as the Switch HOME button. Reconnect the controller or relaunch the game after changing it.")
+"""
+)
+
+assert_contains("src/MeloNX/MeloNX/Core/Controllers/NativeController.swift", "if input == .home, guideOpensMenu {")
+assert_contains("src/MeloNX/MeloNX/Core/Controllers/Menu/MenuNavigator.swift", ".guide: .cancel,")
+assert_contains("src/MeloNX/MeloNX/UI/Emulation/Config/InGameConfigView.swift", "final class GuideMenuState: ObservableObject")
+assert_contains("src/MeloNX/MeloNX/UI/Emulation/EmulationView.swift", ".menuNavigation(isActive: guideMenu.isPresented)")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "guideOpensMenu(true).projectedValue")
