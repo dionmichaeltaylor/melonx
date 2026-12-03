@@ -2574,3 +2574,64 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "ref int warm
 assert_contains("src/Ryujinx.Library/Window/WindowBase.cs", "LoadingCompileGate.WaitBeforeFirstFrame(30_000);")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalPrebuildPipelines(true).projectedValue")
 
+
+# Patch 43: make Patch 14's texture-readback barriers switchable.
+# BOTW water renders white on this build. Patch 14 is the only change on the rendering
+# path, so the "Texture Readback Barriers" toggle (default on, the current behaviour)
+# lets one build compare the water with the barriers on and off.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "        public static bool PrebuildPipelinesEnabled { get; private set; } = true;\n",
+    "        public static bool PrebuildPipelinesEnabled { get; private set; } = true;\n"
+    "        public static bool ReadbackBarriersEnabled { get; private set; } = true;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "            PrebuildPipelinesEnabled = ExperimentalFlag(\"MELONX_PREBUILD_PIPELINES\", true);\n",
+    "            PrebuildPipelinesEnabled = ExperimentalFlag(\"MELONX_PREBUILD_PIPELINES\", true);\n"
+    "            ReadbackBarriersEnabled = ExperimentalFlag(\"MELONX_READBACK_BARRIERS\", true);\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "prebuild-pipelines={PrebuildPipelinesEnabled}.",
+    "prebuild-pipelines={PrebuildPipelinesEnabled}, readback-barriers={ReadbackBarriersEnabled}."
+)
+for _src in ("BufferHolder.DefaultAccessFlags,\n                        AccessFlags.TransferWriteBit,",
+             "AccessFlags.TransferWriteBit,\n                        BufferHolder.DefaultAccessFlags,"):
+    replace_once(
+        "src/Ryujinx.Graphics.Vulkan/TextureStorage.cs",
+        "                    BufferHolder.InsertBufferBarrier(\n"
+        "                        _gd,\n"
+        "                        commandBuffer,\n"
+        "                        buffer,\n"
+        "                        " + _src,
+        "                    if (BackgroundCompilationScheduler.ReadbackBarriersEnabled)\n"
+        "                    BufferHolder.InsertBufferBarrier(\n"
+        "                        _gd,\n"
+        "                        commandBuffer,\n"
+        "                        buffer,\n"
+        "                        " + _src,
+    )
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_PREBUILD_PIPELINES", (nativeSettingsManager.experimentalPrebuildPipelines(true).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_PREBUILD_PIPELINES", (nativeSettingsManager.experimentalPrebuildPipelines(true).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_READBACK_BARRIERS", (nativeSettingsManager.experimentalReadbackBarriers(true).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                                info: "Before gameplay starts, rebuilds more of the graphics pipelines this game used last time (up to 1,024), holding the loading screen up to 30 seconds longer. Fewer stutters in the first minutes, longer loading. Applies to the next game launch.")
+""",
+    """                                info: "Before gameplay starts, rebuilds more of the graphics pipelines this game used last time (up to 1,024), holding the loading screen up to 30 seconds longer. Fewer stutters in the first minutes, longer loading. Applies to the next game launch.")
+
+                NativeToggleRow("Texture Readback Barriers", icon: "drop",
+                                isOn: nativeSettingsManager.experimentalReadbackBarriers(true).projectedValue,
+                                info: "Extra GPU synchronisation when textures are copied back for the game to read. Turn OFF to test whether it causes white water in Breath of the Wild. Applies to the next game launch.")
+"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/TextureStorage.cs", "if (BackgroundCompilationScheduler.ReadbackBarriersEnabled)")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalReadbackBarriers(true).projectedValue")
+
