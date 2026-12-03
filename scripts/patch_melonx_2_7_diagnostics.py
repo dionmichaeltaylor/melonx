@@ -2635,3 +2635,72 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.Vulkan/TextureStorage.cs", "if (BackgroundCompilationScheduler.ReadbackBarriersEnabled)")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalReadbackBarriers(true).projectedValue")
 
+
+# Patch 44: show and log the device's thermal state.
+# Heat skewed several comparisons (Builds 119 and 120). The performance overlay gets a
+# "Show Thermal State" option (default on; orange at Serious or Critical), and the log
+# records the thermal state at game start and every time iOS reports a change.
+replace_once(
+    "src/MeloNX/MeloNX/UI/Emulation/PerformanceDisplay/PerformanceOverlay.swift",
+    "struct PerformanceOverlayView: View {\n",
+    """func thermalStateName(_ state: ProcessInfo.ThermalState) -> String {
+    switch state {
+    case .nominal: return "Nominal"
+    case .fair: return "Fair"
+    case .serious: return "Serious"
+    case .critical: return "Critical"
+    @unknown default: return "Unknown"
+    }
+}
+
+struct PerformanceOverlayView: View {
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Emulation/PerformanceDisplay/PerformanceOverlay.swift",
+    """        if nativeSettings.performanceFIFO(false).bool {""",
+    """        if nativeSettings.performanceThermal(true).bool {
+            let thermalState = ProcessInfo.processInfo.thermalState
+            Text("Thermal: " + thermalStateName(thermalState))
+                .foregroundStyle(thermalState == .serious || thermalState == .critical ? Color.orange : Color.white)
+        }
+
+        if nativeSettings.performanceFIFO(false).bool {"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                    NativeToggleRow("Show FIFO", icon: "arrow.left.arrow.right",
+                                    isOn: nativeSettingsManager.performanceFIFO.projectedValue)
+""",
+    """                    NativeToggleRow("Show FIFO", icon: "arrow.left.arrow.right",
+                                    isOn: nativeSettingsManager.performanceFIFO.projectedValue)
+
+                    NativeToggleRow("Show Thermal State", icon: "thermometer",
+                                    isOn: nativeSettingsManager.performanceThermal(true).projectedValue,
+                                    info: "Shows how warm iOS reports the device to be. At Serious or Critical the system slows the chip down, so frame rates drop.")
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/MeloNXApp.swift",
+    "        initEnvironmentVariables()\n        Ryujinx.initialize()\n",
+    """        initEnvironmentVariables()
+        Ryujinx.initialize()
+        NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) { _ in
+            NSLog("%@", "DIAGNOSTICS: thermal state changed to \\(thermalStateName(ProcessInfo.processInfo.thermalState)).")
+        }
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_READBACK_BARRIERS", (nativeSettingsManager.experimentalReadbackBarriers(true).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_READBACK_BARRIERS", (nativeSettingsManager.experimentalReadbackBarriers(true).value as Bool) ? "1" : "0", 1)
+        NSLog("%@", "DIAGNOSTICS: thermal state at game start: \\(thermalStateName(ProcessInfo.processInfo.thermalState)).")
+"""
+)
+
+assert_contains("src/MeloNX/MeloNX/UI/Emulation/PerformanceDisplay/PerformanceOverlay.swift", "func thermalStateName(_ state: ProcessInfo.ThermalState) -> String {")
+assert_contains("src/MeloNX/MeloNX/UI/Emulation/PerformanceDisplay/PerformanceOverlay.swift", "nativeSettings.performanceThermal(true).bool")
+assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "ProcessInfo.thermalStateDidChangeNotification")
+assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "DIAGNOSTICS: thermal state at game start")
+
