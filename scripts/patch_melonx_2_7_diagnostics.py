@@ -3080,3 +3080,234 @@ assert_contains("src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs", "
 assert_contains("src/Ryujinx.Library/Window/WindowBase.cs", "GameThreadQos.Apply(\"gpu\");")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalGameThreadQos(true).projectedValue")
 
+
+# Patch 48: GPU-thread profiling (diagnostics, off by default).
+# Heavy scenes (Age of Calamity battles) spend 15-45 ms per frame on the GPU thread, and the
+# GPFIFO samples show command parsing itself is cheap. With "GPU-Thread Profiling" on, the
+# state update run before each draw is timed, split into shader lookup/translation, texture
+# binding commits, buffer binding commits and the rest, and logged every ~5 s as ms per
+# second next to the GPFIFO line. Off: one static bool check per measured call.
+(ROOT / "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs").write_text("""using System;
+using System.Diagnostics;
+
+namespace Ryujinx.Graphics.Gpu
+{
+    /// <summary>
+    /// Experimental GPU-thread profiler. Accumulates time per category on the GPU thread and
+    /// reports it with the GPFIFO diagnostics. Controlled by MELONX_GPU_PROFILE (default off).
+    /// </summary>
+    static class GpuThreadProfiler
+    {
+        public const int StateUpdate = 0;
+        public const int ShaderLookup = 1;
+        public const int TextureCommit = 2;
+        public const int BufferCommit = 3;
+        private const int CategoryCount = 4;
+
+        private static readonly long[] _ticks = new long[CategoryCount];
+        private static readonly long[] _counts = new long[CategoryCount];
+
+        public static bool Enabled { get; private set; }
+
+        public static void Configure()
+        {
+            Enabled = Environment.GetEnvironmentVariable("MELONX_GPU_PROFILE") == "1";
+            Array.Clear(_ticks);
+            Array.Clear(_counts);
+        }
+
+        public static long Begin()
+        {
+            return Enabled ? Stopwatch.GetTimestamp() : 0;
+        }
+
+        public static void End(int category, long start)
+        {
+            if (start != 0)
+            {
+                _ticks[category] += Stopwatch.GetTimestamp() - start;
+                _counts[category]++;
+            }
+        }
+
+        public static string Report(double windowSeconds)
+        {
+            double Ms(int category) => _ticks[category] * 1000.0 / Stopwatch.Frequency / Math.Max(windowSeconds, 0.001);
+
+            double state = Ms(StateUpdate);
+            double shader = Ms(ShaderLookup);
+            double texture = Ms(TextureCommit);
+            double buffer = Ms(BufferCommit);
+
+            string report =
+                $"DIAGNOSTICS: GPU-thread profile (ms per second) state-update={state:F1} [shader-lookup={shader:F1}, texture-commit={texture:F1}, buffer-commit={buffer:F1}, other={Math.Max(0, state - shader - texture - buffer):F1}], " +
+                $"updates/s={_counts[StateUpdate] / Math.Max(windowSeconds, 0.001):F0}.";
+
+            Array.Clear(_ticks);
+            Array.Clear(_counts);
+
+            return report;
+        }
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuContext.cs",
+    """        public GpuContext(IRenderer renderer, DirtyHacks hacks)
+        {
+            Renderer = renderer;
+""",
+    """        public GpuContext(IRenderer renderer, DirtyHacks hacks)
+        {
+            Renderer = renderer;
+            GpuThreadProfiler.Configure();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Engine/Threed/StateUpdater.cs",
+    "        public void Update()\n        {\n",
+    """        public void Update()
+        {
+            long profileStart = GpuThreadProfiler.Begin();
+
+            try
+            {
+                UpdateUnprofiled();
+            }
+            finally
+            {
+                GpuThreadProfiler.End(GpuThreadProfiler.StateUpdate, profileStart);
+            }
+        }
+
+        private void UpdateUnprofiled()
+        {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Shader/ShaderCache.cs",
+    """        public CachedShaderProgram GetGraphicsShader(
+            ref ThreedClassState state,
+            ref ProgramPipelineState pipeline,
+            GpuChannel channel,
+            int samplerPoolMaximumId,
+            ref GpuChannelPoolState poolState,
+            ref GpuChannelGraphicsState graphicsState,
+            ShaderAddresses addresses)
+        {
+""",
+    """        public CachedShaderProgram GetGraphicsShader(
+            ref ThreedClassState state,
+            ref ProgramPipelineState pipeline,
+            GpuChannel channel,
+            int samplerPoolMaximumId,
+            ref GpuChannelPoolState poolState,
+            ref GpuChannelGraphicsState graphicsState,
+            ShaderAddresses addresses)
+        {
+            long profileStart = GpuThreadProfiler.Begin();
+
+            try
+            {
+                return GetGraphicsShaderUnprofiled(ref state, ref pipeline, channel, samplerPoolMaximumId, ref poolState, ref graphicsState, addresses);
+            }
+            finally
+            {
+                GpuThreadProfiler.End(GpuThreadProfiler.ShaderLookup, profileStart);
+            }
+        }
+
+        private CachedShaderProgram GetGraphicsShaderUnprofiled(
+            ref ThreedClassState state,
+            ref ProgramPipelineState pipeline,
+            GpuChannel channel,
+            int samplerPoolMaximumId,
+            ref GpuChannelPoolState poolState,
+            ref GpuChannelGraphicsState graphicsState,
+            ShaderAddresses addresses)
+        {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureManager.cs",
+    """        public bool CommitGraphicsBindings(ShaderSpecializationState specState, out bool scaleMismatch)
+        {
+""",
+    """        public bool CommitGraphicsBindings(ShaderSpecializationState specState, out bool scaleMismatch)
+        {
+            long profileStart = GpuThreadProfiler.Begin();
+
+            try
+            {
+                return CommitGraphicsBindingsUnprofiled(specState, out scaleMismatch);
+            }
+            finally
+            {
+                GpuThreadProfiler.End(GpuThreadProfiler.TextureCommit, profileStart);
+            }
+        }
+
+        private bool CommitGraphicsBindingsUnprofiled(ShaderSpecializationState specState, out bool scaleMismatch)
+        {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """        public void CommitGraphicsBindings(bool indexed)
+        {
+""",
+    """        public void CommitGraphicsBindings(bool indexed)
+        {
+            long profileStart = GpuThreadProfiler.Begin();
+
+            try
+            {
+                CommitGraphicsBindingsUnprofiled(indexed);
+            }
+            finally
+            {
+                GpuThreadProfiler.End(GpuThreadProfiler.BufferCommit, profileStart);
+            }
+        }
+
+        private void CommitGraphicsBindingsUnprofiled(bool indexed)
+        {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs",
+    """                            $"DIAGNOSTICS: GPFIFO sampled Process avg={averageMs:F3} ms, max={maxMs:F3} ms, sampled-buffers={_diagnosticCommandBuffers}, sampled-words={_diagnosticSampleWords} per {Stopwatch.GetElapsedTime(_diagnosticWindowStart).TotalSeconds:F1} s.");
+                    }
+""",
+    """                            $"DIAGNOSTICS: GPFIFO sampled Process avg={averageMs:F3} ms, max={maxMs:F3} ms, sampled-buffers={_diagnosticCommandBuffers}, sampled-words={_diagnosticSampleWords} per {Stopwatch.GetElapsedTime(_diagnosticWindowStart).TotalSeconds:F1} s.");
+                    }
+
+                    if (GpuThreadProfiler.Enabled)
+                    {
+                        Logger.Notice.PrintMsg(LogClass.Gpu, GpuThreadProfiler.Report(Stopwatch.GetElapsedTime(_diagnosticWindowStart).TotalSeconds));
+                    }
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_GAME_THREAD_QOS", (nativeSettingsManager.experimentalGameThreadQos(true).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_GAME_THREAD_QOS", (nativeSettingsManager.experimentalGameThreadQos(true).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_GPU_PROFILE", (nativeSettingsManager.experimentalGpuProfile(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("GPU-Thread Profiling", icon: "chart.bar.xaxis",
+                                isOn: nativeSettingsManager.experimentalGpuProfile(false).projectedValue,
+                                info: "Diagnostics only: logs where the GPU thread spends its time (shader lookup, texture and buffer bindings) every few seconds. Small overhead; leave OFF for normal play. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "MELONX_GPU_PROFILE")
+assert_contains("src/Ryujinx.Graphics.Gpu/Engine/Threed/StateUpdater.cs", "GpuThreadProfiler.End(GpuThreadProfiler.StateUpdate, profileStart);")
+assert_contains("src/Ryujinx.Graphics.Gpu/Engine/GPFifo/GPFifoDevice.cs", "GpuThreadProfiler.Report(")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalGpuProfile(false).projectedValue")
+
