@@ -2389,3 +2389,188 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
 assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "MELONX_LOADING_PARALLEL_COMPILE")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalLoadingParallelCompile(true).projectedValue")
 
+
+# Patch 42: pre-build recorded pipeline variants while the game is loading.
+# Each program's warm-up normally replays 1 recorded variant (96 per session). While the
+# game loads, and when the "Pre-build Pipelines While Loading" toggle is on (default),
+# replay up to 4 per program from a separate 1,024-entry loading budget, and hold the
+# first frame for up to 30 s until the compile queues drain, so the variants a game used
+# last time are ready before gameplay instead of being compiled during its first minute.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "        public static bool LoadingParallelCompileEnabled { get; private set; } = true;\n",
+    """        public static bool LoadingParallelCompileEnabled { get; private set; } = true;
+        public static bool PrebuildPipelinesEnabled { get; private set; } = true;
+        private static BackgroundCompilationScheduler _current;
+
+        /// <summary>
+        /// Holds the first frame (bounded) until loading-time compiles, including pre-built
+        /// pipeline variants, have drained. No-op outside the loading phase or when disabled.
+        /// </summary>
+        internal static void WaitForLoadingCompiles(int timeoutMs)
+        {
+            BackgroundCompilationScheduler scheduler = _current;
+
+            if (scheduler == null || !_loadingPhase || !PrebuildPipelinesEnabled)
+            {
+                return;
+            }
+
+            long start = Stopwatch.GetTimestamp();
+            bool drained = false;
+
+            while (Stopwatch.GetElapsedTime(start).TotalMilliseconds < timeoutMs)
+            {
+                int remaining = Math.Max(1, timeoutMs - (int)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+
+                if (scheduler._shaderQueue.WaitForIdle(remaining) && scheduler._pipelineQueue.WaitForIdle(remaining))
+                {
+                    // Completed compiles queue their warm-up variants from continuations; only
+                    // stop once the queues stay empty for a moment.
+                    Thread.Sleep(250);
+
+                    if (scheduler._shaderQueue.PendingCount == 0 && scheduler._pipelineQueue.PendingCount == 0)
+                    {
+                        drained = true;
+                        break;
+                    }
+                }
+            }
+
+            Logger.Notice.PrintMsg(
+                LogClass.Gpu,
+                $"DIAGNOSTICS: pre-build wait {Stopwatch.GetElapsedTime(start).TotalSeconds:F1} s before first frame; " +
+                (drained ? "compile queues drained." : $"timed out with {scheduler._pipelineQueue.PendingCount} pipeline jobs pending."));
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "            LoadingParallelCompileEnabled = ExperimentalFlag(\"MELONX_LOADING_PARALLEL_COMPILE\", true);\n"
+    "            Logger.Notice.PrintMsg(LogClass.Gpu, $\"DIAGNOSTICS: experimental flags loading-parallel-compile={LoadingParallelCompileEnabled}.\");\n",
+    "            LoadingParallelCompileEnabled = ExperimentalFlag(\"MELONX_LOADING_PARALLEL_COMPILE\", true);\n"
+    "            PrebuildPipelinesEnabled = ExperimentalFlag(\"MELONX_PREBUILD_PIPELINES\", true);\n"
+    "            ShaderCollection.ResetLoadingWarmupBudget();\n"
+    "            _current = this;\n"
+    "            Logger.Notice.PrintMsg(LogClass.Gpu, $\"DIAGNOSTICS: experimental flags loading-parallel-compile={LoadingParallelCompileEnabled}, prebuild-pipelines={PrebuildPipelinesEnabled}.\");\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "            private WorkItem TryTake(bool demandOnly)\n",
+    """            public int PendingCount
+            {
+                get
+                {
+                    lock (_queueLock)
+                    {
+                        return _scheduled.Count;
+                    }
+                }
+            }
+
+            public bool WaitForIdle(int timeoutMs)
+            {
+                long deadline = Environment.TickCount64 + timeoutMs;
+
+                lock (_queueLock)
+                {
+                    while (_scheduled.Count != 0)
+                    {
+                        long remaining = deadline - Environment.TickCount64;
+
+                        if (remaining <= 0)
+                        {
+                            return false;
+                        }
+
+                        Monitor.Wait(_queueLock, (int)Math.Min(remaining, 100));
+                    }
+
+                    return true;
+                }
+            }
+
+            private WorkItem TryTake(bool demandOnly)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    "    sealed class BackgroundCompilationScheduler : IDisposable\n",
+    """    public static class LoadingCompileGate
+    {
+        /// <summary>
+        /// Called on the GPU thread after the shader cache loads and before the first frame.
+        /// </summary>
+        public static void WaitBeforeFirstFrame(int timeoutMs) => BackgroundCompilationScheduler.WaitForLoadingCompiles(timeoutMs);
+    }
+
+    sealed class BackgroundCompilationScheduler : IDisposable
+"""
+)
+
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    "        private const int MaxRecordedPipelineWarmupsPerShader = 1;\n",
+    """        private const int LoadingRecordedPipelineWarmupsPerShader = 4;
+        private const int LoadingRecordedPipelineWarmupBudget = 1024;
+        private static int _remainingLoadingPipelineWarmups = LoadingRecordedPipelineWarmupBudget;
+        private static bool PrebuildWarmupActive => BackgroundCompilationScheduler.LoadingPhase && BackgroundCompilationScheduler.PrebuildPipelinesEnabled;
+        private static int MaxRecordedPipelineWarmupsPerShader => PrebuildWarmupActive ? LoadingRecordedPipelineWarmupsPerShader : 1;
+
+        internal static void ResetLoadingWarmupBudget()
+        {
+            Interlocked.Exchange(ref _remainingLoadingPipelineWarmups, LoadingRecordedPipelineWarmupBudget);
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    "        private void QueueRecordedPipelineWarmup()\n        {\n",
+    "        private void QueueRecordedPipelineWarmup()\n        {\n"
+    "            bool loadingWarmup = PrebuildWarmupActive;\n"
+    "            ref int warmupBudget = ref loadingWarmup ? ref _remainingLoadingPipelineWarmups : ref _remainingRecordedPipelineWarmups;\n\n"
+)
+_sc = ROOT / "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs"
+_text = _sc.read_text(encoding="utf-8")
+if _text.count("ref _remainingRecordedPipelineWarmups") != 6:
+    raise SystemExit(f"Expected 6 warm-up budget references, found {_text.count('ref _remainingRecordedPipelineWarmups')}")
+_text = _text.replace("ref loadingWarmup ? ref _remainingLoadingPipelineWarmups : ref _remainingRecordedPipelineWarmups", "@@BUDGET_SELECT@@")
+_text = _text.replace("ref _remainingRecordedPipelineWarmups", "ref warmupBudget")
+_text = _text.replace("@@BUDGET_SELECT@@", "ref loadingWarmup ? ref _remainingLoadingPipelineWarmups : ref _remainingRecordedPipelineWarmups")
+_text = _text.replace("global-budget-remaining=", "loading={loadingWarmup}, global-budget-remaining=", 1)
+_sc.write_text(_text, encoding="utf-8")
+
+replace_once(
+    "src/Ryujinx.Library/Window/WindowBase.cs",
+    """                Device.Gpu.InitializeShaderCache(_gpuCancellationTokenSource.Token);
+""",
+    """                Device.Gpu.InitializeShaderCache(_gpuCancellationTokenSource.Token);
+                Ryujinx.Graphics.Vulkan.LoadingCompileGate.WaitBeforeFirstFrame(30_000);
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_LOADING_PARALLEL_COMPILE", (nativeSettingsManager.experimentalLoadingParallelCompile(true).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_LOADING_PARALLEL_COMPILE", (nativeSettingsManager.experimentalLoadingParallelCompile(true).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_PREBUILD_PIPELINES", (nativeSettingsManager.experimentalPrebuildPipelines(true).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                                info: "Until the first frame appears, the threads reserved for urgent compiles also help load the shader cache, so games start sooner. Applies to the next game launch.")
+""",
+    """                                info: "Until the first frame appears, the threads reserved for urgent compiles also help load the shader cache, so games start sooner. Applies to the next game launch.")
+
+                NativeToggleRow("Pre-build Pipelines While Loading", icon: "square.stack.3d.up",
+                                isOn: nativeSettingsManager.experimentalPrebuildPipelines(true).projectedValue,
+                                info: "Before gameplay starts, rebuilds more of the graphics pipelines this game used last time (up to 1,024), holding the loading screen up to 30 seconds longer. Fewer stutters in the first minutes, longer loading. Applies to the next game launch.")
+"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "public static class LoadingCompileGate")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "DIAGNOSTICS: pre-build wait")
+assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "ref int warmupBudget = ref loadingWarmup ? ref _remainingLoadingPipelineWarmups : ref _remainingRecordedPipelineWarmups;")
+assert_contains("src/Ryujinx.Library/Window/WindowBase.cs", "LoadingCompileGate.WaitBeforeFirstFrame(30_000);")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalPrebuildPipelines(true).projectedValue")
+
