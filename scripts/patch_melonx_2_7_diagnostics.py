@@ -4142,3 +4142,155 @@ assert_contains("src/MeloNX/MeloNX/UI/Main/AirplayView.swift", "final class TVLi
 assert_contains("src/MeloNX/MeloNX/UI/Main/AirplayView.swift", "TVLibrarySounds.shared.playMove()")
 assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "DIAGNOSTICS: TV library sounds")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "tvLibrarySounds(false).projectedValue")
+
+# Patch 54: texture pool counters (toggle "Texture Pool Counters", default off).
+# Build 130 (Age of Calamity, Texture Path Timing on) isolated texture commits at ~158 ms/s in
+# busy windows: slow lookups ~77 ms/s (64% of bindings miss the fast path although only ~46
+# draws/s had a pool modification) and pool checks ~61 ms/s (~2 us per draw). To tell whether
+# the game alternates pools (each switch calls Rebind() and discards every cached binding)
+# or pays for sequence-change pool syncs, this counts pool switches and pool reloads per
+# second, and counts and times texture-pool sequence syncs. It enables the profile report on
+# its own; the startup profiling-flags line includes it. Off: no counting or timing.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    "        public const int TextureFastSync = 9;\n        private const int CategoryCount = 10;\n",
+    "        public const int TextureFastSync = 9;\n"
+    "        public const int TexturePoolSync = 10;\n"
+    "        private const int CategoryCount = 11;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    "        public const int ArrayBindings = 3;\n        private const int CounterCount = 4;\n",
+    "        public const int ArrayBindings = 3;\n"
+    "        public const int PoolSwitches = 4;\n"
+    "        public const int PoolReloads = 5;\n"
+    "        public const int PoolSyncs = 6;\n"
+    "        private const int CounterCount = 7;\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    "        public static bool DetailEnabled { get; private set; }\n",
+    "        public static bool DetailEnabled { get; private set; }\n\n"
+    "        public static bool PoolCountersEnabled { get; private set; }\n"
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """            Enabled = profile || DetailEnabled;
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: GPU profiling flags gpu-thread-profile={profile}, texture-path-timing={DetailEnabled}.");
+""",
+    """            PoolCountersEnabled = Environment.GetEnvironmentVariable("MELONX_TEXTURE_POOL_COUNTERS") == "1";
+            Enabled = profile || DetailEnabled || PoolCountersEnabled;
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: GPU profiling flags gpu-thread-profile={profile}, texture-path-timing={DetailEnabled}, texture-pool-counters={PoolCountersEnabled}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    "        public static long BeginDetail()\n",
+    """        public static long BeginPool()
+        {
+            return PoolCountersEnabled ? Stopwatch.GetTimestamp() : 0;
+        }
+
+        public static void CountPool(int counter)
+        {
+            if (PoolCountersEnabled)
+            {
+                _counters[counter]++;
+            }
+        }
+
+        public static long BeginDetail()
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """            if (DetailEnabled)
+            {
+                double bindings = Ms(TextureBindings);""",
+    """            if (PoolCountersEnabled)
+            {
+                report += $" Texture pool detail: switches/s={PerSecond(PoolSwitches):F0}, reloads/s={PerSecond(PoolReloads):F0}, sequence-syncs/s={PerSecond(PoolSyncs):F0}, sync-ms/s={Ms(TexturePoolSync):F1}.";
+            }
+
+            if (DetailEnabled)
+            {
+                double bindings = Ms(TextureBindings);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """            if (_cachedTexturePool != texturePool || _cachedSamplerPool != samplerPool)
+            {
+                Rebind();
+""",
+    """            if (_cachedTexturePool != texturePool || _cachedSamplerPool != samplerPool)
+            {
+                if (!_isCompute)
+                {
+                    GpuThreadProfiler.CountPool(GpuThreadProfiler.PoolSwitches);
+                }
+
+                Rebind();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """            if (texturePool == null)
+            {
+                ulong poolAddress = memoryManager.Translate(_texturePoolGpuVa);
+""",
+    """            if (texturePool == null)
+            {
+                if (!_isCompute)
+                {
+                    GpuThreadProfiler.CountPool(GpuThreadProfiler.PoolReloads);
+                }
+
+                ulong poolAddress = memoryManager.Translate(_texturePoolGpuVa);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs",
+    """        public int CheckModified()
+        {
+            if (SequenceNumber != Context.SequenceNumber)
+            {
+                SequenceNumber = Context.SequenceNumber;
+
+                SynchronizeMemory();
+            }""",
+    """        public int CheckModified()
+        {
+            if (SequenceNumber != Context.SequenceNumber)
+            {
+                SequenceNumber = Context.SequenceNumber;
+
+                GpuThreadProfiler.CountPool(GpuThreadProfiler.PoolSyncs);
+                long profilePoolSync = GpuThreadProfiler.BeginPool();
+
+                SynchronizeMemory();
+
+                GpuThreadProfiler.End(GpuThreadProfiler.TexturePoolSync, profilePoolSync);
+            }"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_TEXTURE_PATH_PROFILE", (nativeSettingsManager.experimentalTexturePathProfile(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_TEXTURE_PATH_PROFILE", (nativeSettingsManager.experimentalTexturePathProfile(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_TEXTURE_POOL_COUNTERS", (nativeSettingsManager.experimentalPoolCounters(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Texture Pool Counters", icon: "number",
+                                isOn: nativeSettingsManager.experimentalPoolCounters(false).projectedValue,
+                                info: "Diagnostics only: counts texture pool switches, reloads and syncs and turns on the GPU-thread profile report. Small overhead; leave OFF for normal play. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "texture-pool-counters={PoolCountersEnabled}")
+assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs", "GpuThreadProfiler.CountPool(GpuThreadProfiler.PoolSwitches);")
+assert_contains("src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs", "GpuThreadProfiler.End(GpuThreadProfiler.TexturePoolSync, profilePoolSync);")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalPoolCounters(false).projectedValue")
