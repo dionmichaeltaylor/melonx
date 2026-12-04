@@ -3988,3 +3988,157 @@ assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "DIAGNOSTICS: G
 assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs", "GpuThreadProfiler.End(GpuThreadProfiler.TextureSlowLookup, profileSlowLookup);")
 assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs", "GpuThreadProfiler.End(GpuThreadProfiler.TextureFastSync, profileFastSync);")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalTexturePathProfile(false).projectedValue")
+
+# Patch 53: original navigation sounds for the TV library (toggle "TV Library Sounds", default off).
+# Short tones are synthesised in code (no bundled or third-party audio): a soft click when the
+# selection moves and a brighter two-note chime when a game starts. They play through the
+# current audio route, so over HDMI they come from the TV. Only TVLibraryView plays them, and
+# only when the toggle is on; the game-start log records the setting.
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/AirplayView.swift",
+    "import SwiftUI\n\nstruct AirplayView: View {\n",
+    "import SwiftUI\nimport AVFoundation\n\nstruct AirplayView: View {\n"
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/AirplayView.swift",
+    """        switch event {
+        case .left:
+            selectedIndex = max(0, min(selectedIndex, count - 1) - 1)
+        case .right:
+            selectedIndex = min(count - 1, selectedIndex + 1)
+        case .confirm:
+            let game = ryujinxController.games[min(selectedIndex, count - 1)]
+
+            DispatchQueue.main.async {""",
+    """        let soundsEnabled: Bool = NativeSettingsManager.shared.setting(forKey: "tvLibrarySounds", default: false).value
+        let previousIndex = min(selectedIndex, count - 1)
+
+        switch event {
+        case .left:
+            selectedIndex = max(0, previousIndex - 1)
+
+            if soundsEnabled && selectedIndex != previousIndex {
+                TVLibrarySounds.shared.playMove()
+            }
+        case .right:
+            selectedIndex = min(count - 1, previousIndex + 1)
+
+            if soundsEnabled && selectedIndex != previousIndex {
+                TVLibrarySounds.shared.playMove()
+            }
+        case .confirm:
+            let game = ryujinxController.games[previousIndex]
+
+            if soundsEnabled {
+                TVLibrarySounds.shared.playSelect()
+            }
+
+            DispatchQueue.main.async {"""
+)
+_air = ROOT / "src/MeloNX/MeloNX/UI/Main/AirplayView.swift"
+_air_text = _air.read_text(encoding="utf-8")
+if "final class TVLibrarySounds" in _air_text:
+    raise SystemExit("TVLibrarySounds already present")
+_air.write_text(_air_text.rstrip("\n") + """
+
+
+/// Original UI tones for the TV library, synthesised in code.
+final class TVLibrarySounds {
+    static let shared = TVLibrarySounds()
+
+    private let move: AVAudioPlayer?
+    private let select: AVAudioPlayer?
+
+    private init() {
+        move = TVLibrarySounds.makePlayer(tones: [(1046.5, 0.035)], volume: 0.25)
+        select = TVLibrarySounds.makePlayer(tones: [(1318.5, 0.045), (1760.0, 0.07)], volume: 0.3)
+    }
+
+    func playMove() {
+        play(move)
+    }
+
+    func playSelect() {
+        play(select)
+    }
+
+    private func play(_ player: AVAudioPlayer?) {
+        guard let player else { return }
+
+        player.currentTime = 0
+        player.play()
+    }
+
+    private static func makePlayer(tones: [(Double, Double)], volume: Float) -> AVAudioPlayer? {
+        let sampleRate = 44_100.0
+        var samples: [Int16] = []
+
+        for (frequency, duration) in tones {
+            let count = Int(sampleRate * duration)
+
+            for n in 0..<count {
+                let time = Double(n) / sampleRate
+                let attack = min(1.0, Double(n) / (sampleRate * 0.004))
+                let release = max(0.0, 1.0 - Double(n) / Double(count))
+                let value = sin(2.0 * Double.pi * frequency * time) * attack * release * release * 0.6
+
+                samples.append(Int16(value * Double(Int16.max)))
+            }
+        }
+
+        var data = Data()
+
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+
+        let byteCount = UInt32(samples.count * 2)
+
+        data.append(contentsOf: Array("RIFF".utf8))
+        append(UInt32(36) + byteCount)
+        data.append(contentsOf: Array("WAVE".utf8))
+        data.append(contentsOf: Array("fmt ".utf8))
+        append(UInt32(16))
+        append(UInt16(1))
+        append(UInt16(1))
+        append(UInt32(44_100))
+        append(UInt32(44_100 * 2))
+        append(UInt16(2))
+        append(UInt16(16))
+        data.append(contentsOf: Array("data".utf8))
+        append(byteCount)
+
+        for sample in samples {
+            append(sample)
+        }
+
+        let player = try? AVAudioPlayer(data: data)
+        player?.volume = volume
+        player?.prepareToPlay()
+
+        return player
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        NSLog("%@", "DIAGNOSTICS: TV library \\((nativeSettingsManager.tvLibraryMode(false).value as Bool) ? "on" : "off").")
+""",
+    """        NSLog("%@", "DIAGNOSTICS: TV library \\((nativeSettingsManager.tvLibraryMode(false).value as Bool) ? "on" : "off").")
+        NSLog("%@", "DIAGNOSTICS: TV library sounds \\((nativeSettingsManager.tvLibrarySounds(false).value as Bool) ? "on" : "off").")
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("TV Library Sounds", icon: "speaker.wave.2",
+                                isOn: nativeSettingsManager.tvLibrarySounds(false).projectedValue,
+                                info: "Plays short original tones in the TV Library: a soft click when the selection moves and a chime when a game starts. Takes effect immediately.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/MeloNX/MeloNX/UI/Main/AirplayView.swift", "final class TVLibrarySounds")
+assert_contains("src/MeloNX/MeloNX/UI/Main/AirplayView.swift", "TVLibrarySounds.shared.playMove()")
+assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "DIAGNOSTICS: TV library sounds")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "tvLibrarySounds(false).projectedValue")
