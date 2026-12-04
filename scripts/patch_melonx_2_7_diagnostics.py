@@ -4294,3 +4294,396 @@ assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "texture-pool-c
 assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs", "GpuThreadProfiler.CountPool(GpuThreadProfiler.PoolSwitches);")
 assert_contains("src/Ryujinx.Graphics.Gpu/Image/TexturePool.cs", "GpuThreadProfiler.End(GpuThreadProfiler.TexturePoolSync, profilePoolSync);")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalPoolCounters(false).projectedValue")
+
+# Patch 55: guest CPU profiling (toggle "Guest CPU Profiling", default off).
+# BOTW sits at its 30 fps cap most of the time but has sustained dips (43-minute session:
+# 48 of 516 five-second windows under 27 fps, e.g. 23-24 fps for a minute at 9:00) and
+# 150-300 ms spikes in new areas, while the GPU thread waits on the FIFO (~4 ms per buffer),
+# which points at the emulated CPU side, where the logs have no visibility. On ARM64,
+# LightningJit has no translation cache, so guest code is compiled on the game's own threads
+# the first time it runs in each session. Every 5 s this reports JIT compiles (count, time,
+# longest, guest code size), time inside each supervisor call (waits, locks, IPC) and the
+# CPU use of the busiest threads in the process (Mach thread_info), so a dip can be tied to
+# a saturated guest thread, JIT bursts, blocking waits or host service threads.
+(ROOT / "src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs").write_text("""using Ryujinx.Common.Logging;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+namespace Ryujinx.Cpu.LightningJit
+{
+    /// <summary>
+    /// Experimental diagnostics: JIT compile cost, supervisor-call time and per-thread CPU use,
+    /// reported every 5 seconds. Controlled by MELONX_GUEST_CPU_PROFILE (default off).
+    /// </summary>
+    static partial class GuestCpuProfiler
+    {
+        private const int ReportIntervalMs = 5000;
+        private const int SvcSlots = 0x80;
+        private const int TopSvcs = 6;
+        private const int TopThreads = 8;
+        private const int ThreadBasicInfo = 3;
+        private const int ThreadBasicInfoCount = 10;
+
+        public static bool Enabled { get; private set; }
+
+        private static int _configured;
+        private static Timer _timer;
+        private static long _lastReport;
+        private static bool _threadSampling;
+        private static uint _task;
+        private static Dictionary<uint, long> _lastThreadMicros = new();
+
+        private static long _compileCount;
+        private static long _compileTicks;
+        private static long _compileMaxTicks;
+        private static long _compileGuestBytes;
+        private static readonly long[] _svcTicks = new long[SvcSlots];
+        private static readonly long[] _svcCalls = new long[SvcSlots];
+
+        [LibraryImport("libc")]
+        private static partial uint task_self_trap();
+
+        [LibraryImport("libc")]
+        private static partial int task_threads(uint task, out nint threads, out uint count);
+
+        [LibraryImport("libc")]
+        private static unsafe partial int thread_info(uint thread, int flavor, int* info, ref uint count);
+
+        [LibraryImport("libc")]
+        private static partial int mach_port_deallocate(uint task, uint name);
+
+        [LibraryImport("libc")]
+        private static partial int vm_deallocate(uint task, nuint address, nuint size);
+
+        [LibraryImport("libc")]
+        private static partial nint pthread_from_mach_thread_np(uint thread);
+
+        [LibraryImport("libc")]
+        private static unsafe partial int pthread_getname_np(nint thread, byte* name, nuint length);
+
+        public static void Configure()
+        {
+            if (Interlocked.Exchange(ref _configured, 1) != 0)
+            {
+                return;
+            }
+
+            Enabled = Environment.GetEnvironmentVariable("MELONX_GUEST_CPU_PROFILE") == "1";
+
+            if (Enabled && (OperatingSystem.IsIOS() || OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()))
+            {
+                try
+                {
+                    _task = task_self_trap();
+                    _threadSampling = _task != 0;
+                }
+                catch (Exception e)
+                {
+                    Logger.Warning?.Print(LogClass.Cpu, $"DIAGNOSTICS: guest CPU profile thread sampling unavailable: {e.Message}");
+                }
+            }
+
+            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: guest CPU profiling flags guest-cpu-profile={Enabled}, thread-sampling={_threadSampling}.");
+
+            if (!Enabled)
+            {
+                return;
+            }
+
+            _lastReport = Stopwatch.GetTimestamp();
+
+            if (_threadSampling)
+            {
+                SampleThreads(0, null);
+            }
+
+            _timer = new Timer(_ => Report(), null, ReportIntervalMs, ReportIntervalMs);
+        }
+
+        public static long Begin()
+        {
+            return Enabled ? Stopwatch.GetTimestamp() : 0;
+        }
+
+        public static void EndCompile(long start, int guestBytes)
+        {
+            if (start == 0)
+            {
+                return;
+            }
+
+            long ticks = Stopwatch.GetTimestamp() - start;
+
+            Interlocked.Increment(ref _compileCount);
+            Interlocked.Add(ref _compileTicks, ticks);
+            Interlocked.Add(ref _compileGuestBytes, guestBytes);
+
+            long max;
+
+            while (ticks > (max = Volatile.Read(ref _compileMaxTicks)) &&
+                   Interlocked.CompareExchange(ref _compileMaxTicks, ticks, max) != max)
+            {
+            }
+        }
+
+        public static void EndSvc(long start, int id)
+        {
+            if (start == 0)
+            {
+                return;
+            }
+
+            int slot = id & (SvcSlots - 1);
+
+            Interlocked.Add(ref _svcTicks[slot], Stopwatch.GetTimestamp() - start);
+            Interlocked.Increment(ref _svcCalls[slot]);
+        }
+
+        private static double Ms(long ticks)
+        {
+            return ticks * 1000.0 / Stopwatch.Frequency;
+        }
+
+        private static string SvcName(int id)
+        {
+            return id switch
+            {
+                0x01 => "SetHeapSize",
+                0x06 => "QueryMemory",
+                0x0B => "SleepThread",
+                0x11 => "SignalEvent",
+                0x12 => "ClearEvent",
+                0x16 => "CloseHandle",
+                0x17 => "ResetSignal",
+                0x18 => "WaitSynchronization",
+                0x19 => "CancelSynchronization",
+                0x1A => "ArbitrateLock",
+                0x1B => "ArbitrateUnlock",
+                0x1C => "WaitProcessWideKey",
+                0x1D => "SignalProcessWideKey",
+                0x1E => "GetSystemTick",
+                0x21 => "SendSyncRequest",
+                0x25 => "GetThreadId",
+                0x29 => "GetInfo",
+                0x34 => "WaitForAddress",
+                0x35 => "SignalToAddress",
+                _ => $"svc0x{id:X2}",
+            };
+        }
+
+        private static void Report()
+        {
+            try
+            {
+                long now = Stopwatch.GetTimestamp();
+                double seconds = (now - _lastReport) / (double)Stopwatch.Frequency;
+                _lastReport = now;
+
+                if (seconds <= 0)
+                {
+                    return;
+                }
+
+                long compiles = Interlocked.Exchange(ref _compileCount, 0);
+                long compileTicks = Interlocked.Exchange(ref _compileTicks, 0);
+                long maxTicks = Interlocked.Exchange(ref _compileMaxTicks, 0);
+                long guestBytes = Interlocked.Exchange(ref _compileGuestBytes, 0);
+
+                List<(int Id, long Ticks, long Calls)> svcs = new();
+
+                for (int id = 0; id < SvcSlots; id++)
+                {
+                    long ticks = Interlocked.Exchange(ref _svcTicks[id], 0);
+                    long calls = Interlocked.Exchange(ref _svcCalls[id], 0);
+
+                    if (calls != 0)
+                    {
+                        svcs.Add((id, ticks, calls));
+                    }
+                }
+
+                svcs.Sort((a, b) => b.Ticks.CompareTo(a.Ticks));
+
+                StringBuilder sb = new();
+                sb.Append($"DIAGNOSTICS: guest CPU profile ({seconds:F1} s): JIT compiles/s={compiles / seconds:F0}, compile-ms/s={Ms(compileTicks) / seconds:F1}, longest-compile-ms={Ms(maxTicks):F1}, guest-KiB/s={guestBytes / 1024.0 / seconds:F0}; SVC wall-ms/s (calls/s):");
+
+                for (int i = 0; i < Math.Min(TopSvcs, svcs.Count); i++)
+                {
+                    (int id, long ticks, long calls) = svcs[i];
+                    sb.Append($"{(i == 0 ? " " : ", ")}{SvcName(id)}={Ms(ticks) / seconds:F1} ({calls / seconds:F0})");
+                }
+
+                if (_threadSampling)
+                {
+                    SampleThreads(seconds, sb);
+                }
+
+                sb.Append('.');
+
+                Logger.Notice.Print(LogClass.Cpu, sb.ToString());
+            }
+            catch (Exception e)
+            {
+                _threadSampling = false;
+                Logger.Warning?.Print(LogClass.Cpu, $"DIAGNOSTICS: guest CPU profile report failed: {e.Message}");
+            }
+        }
+
+        private static unsafe string ThreadName(uint port, byte* buffer, int length)
+        {
+            nint pthread = pthread_from_mach_thread_np(port);
+
+            if (pthread != 0 && pthread_getname_np(pthread, buffer, (nuint)length) == 0)
+            {
+                int end = 0;
+
+                while (end < length && buffer[end] != 0)
+                {
+                    end++;
+                }
+
+                if (end != 0)
+                {
+                    return Encoding.UTF8.GetString(buffer, end);
+                }
+            }
+
+            return $"thread-{port:x}";
+        }
+
+        private static unsafe void SampleThreads(double seconds, StringBuilder sb)
+        {
+            if (task_threads(_task, out nint list, out uint count) != 0)
+            {
+                return;
+            }
+
+            Dictionary<uint, long> current = new((int)count);
+            List<(uint Port, double Percent)> rows = new();
+            double total = 0;
+            int* info = stackalloc int[ThreadBasicInfoCount];
+
+            for (int i = 0; i < count; i++)
+            {
+                uint port = (uint)Marshal.ReadInt32(list, i * sizeof(uint));
+                uint infoCount = ThreadBasicInfoCount;
+
+                if (thread_info(port, ThreadBasicInfo, info, ref infoCount) == 0)
+                {
+                    long micros = ((long)info[0] + info[2]) * 1_000_000L + info[1] + info[3];
+
+                    current[port] = micros;
+
+                    if (sb != null && _lastThreadMicros.TryGetValue(port, out long previous))
+                    {
+                        double percent = (micros - previous) / 10_000.0 / seconds;
+
+                        total += percent;
+
+                        if (percent >= 1.0)
+                        {
+                            rows.Add((port, percent));
+                        }
+                    }
+                }
+            }
+
+            if (sb != null)
+            {
+                rows.Sort((a, b) => b.Percent.CompareTo(a.Percent));
+
+                byte* name = stackalloc byte[64];
+
+                sb.Append("; thread CPU %:");
+
+                for (int i = 0; i < Math.Min(TopThreads, rows.Count); i++)
+                {
+                    sb.Append($"{(i == 0 ? " " : ", ")}{ThreadName(rows[i].Port, name, 64)}={rows[i].Percent:F0}");
+                }
+
+                sb.Append($"; process-total={total:F0}% across {count} threads");
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                mach_port_deallocate(_task, (uint)Marshal.ReadInt32(list, i * sizeof(uint)));
+            }
+
+            vm_deallocate(_task, (nuint)list, (nuint)(count * sizeof(uint)));
+
+            _lastThreadMicros = current;
+        }
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/Translator.cs",
+    """        public Translator(IMemoryManager memory, AddressTable<ulong> functionTable)
+        {
+            Memory = memory;
+""",
+    """        public Translator(IMemoryManager memory, AddressTable<ulong> functionTable)
+        {
+            Memory = memory;
+
+            GuestCpuProfiler.Configure();
+"""
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/Translator.cs",
+    """        private CompiledFunction Compile(ulong address, ExecutionMode mode)
+        {
+            return AarchCompiler.Compile(CpuPresets.CortexA57, Memory, address, FunctionTable, Stubs.DispatchStub, mode, RuntimeInformation.ProcessArchitecture);
+        }""",
+    """        private CompiledFunction Compile(ulong address, ExecutionMode mode)
+        {
+            long profileCompile = GuestCpuProfiler.Begin();
+
+            CompiledFunction func = AarchCompiler.Compile(CpuPresets.CortexA57, Memory, address, FunctionTable, Stubs.DispatchStub, mode, RuntimeInformation.ProcessArchitecture);
+
+            GuestCpuProfiler.EndCompile(profileCompile, func.GuestCodeLength);
+
+            return func;
+        }"""
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/NativeInterface.cs",
+    """        public static void SupervisorCall(ulong address, int imm)
+        {
+            GetContext().OnSupervisorCall(address, imm);
+        }""",
+    """        public static void SupervisorCall(ulong address, int imm)
+        {
+            long profileSvc = GuestCpuProfiler.Begin();
+
+            GetContext().OnSupervisorCall(address, imm);
+
+            GuestCpuProfiler.EndSvc(profileSvc, imm);
+        }"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_TEXTURE_POOL_COUNTERS", (nativeSettingsManager.experimentalPoolCounters(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_TEXTURE_POOL_COUNTERS", (nativeSettingsManager.experimentalPoolCounters(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_GUEST_CPU_PROFILE", (nativeSettingsManager.experimentalGuestCpuProfile(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Guest CPU Profiling", icon: "cpu",
+                                isOn: nativeSettingsManager.experimentalGuestCpuProfile(false).projectedValue,
+                                info: "Diagnostics only: every 5 seconds logs JIT compile time, time in system calls and the busiest threads' CPU use. Small overhead; leave OFF for normal play. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs", "MELONX_GUEST_CPU_PROFILE")
+assert_contains("src/Ryujinx.Cpu/LightningJit/Translator.cs", "GuestCpuProfiler.EndCompile(profileCompile, func.GuestCodeLength);")
+assert_contains("src/Ryujinx.Cpu/LightningJit/NativeInterface.cs", "GuestCpuProfiler.EndSvc(profileSvc, imm);")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalGuestCpuProfile(false).projectedValue")

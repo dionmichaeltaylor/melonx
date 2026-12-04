@@ -95,6 +95,7 @@ jobs:
           grep -q 'GpuThreadProfiler.End(GpuThreadProfiler.TextureSlowLookup, profileSlowLookup);' source/src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs
           grep -q 'final class TVLibrarySounds' source/src/MeloNX/MeloNX/UI/Main/AirplayView.swift
           grep -q 'GpuThreadProfiler.CountPool(GpuThreadProfiler.PoolSwitches);' source/src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs
+          grep -q 'GuestCpuProfiler.EndSvc(profileSvc, imm);' source/src/Ryujinx.Cpu/LightningJit/NativeInterface.cs
           grep -q 'BackgroundCompilationScheduler.EndLoadingPhase();' source/src/Ryujinx.Graphics.Vulkan/Window.cs
           grep -q '_shaderQueue = new("Shader", 1, demandWorkerCount: 1, elevateLeadDemandWorker: false);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q '_pipelineQueue = new("Pipeline", 1, demandWorkerCount: PipelineDemandWorkerCount);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
