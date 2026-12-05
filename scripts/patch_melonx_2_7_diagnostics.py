@@ -4687,3 +4687,290 @@ assert_contains("src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs", "MELONX_GUES
 assert_contains("src/Ryujinx.Cpu/LightningJit/Translator.cs", "GuestCpuProfiler.EndCompile(profileCompile, func.GuestCodeLength);")
 assert_contains("src/Ryujinx.Cpu/LightningJit/NativeInterface.cs", "GuestCpuProfiler.EndSvc(profileSvc, imm);")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalGuestCpuProfile(false).projectedValue")
+
+# Patch 57: buffer binding cache (toggle "Buffer Binding Cache", default off).
+# BOTW's GPU-thread profile at Vah Ruta (builds 131-132) puts buffer commits at 120-177 ms/s
+# (~5 ms of every frame, far above textures at 30-40 ms/s) with 45,000-75,000 draws/s. On draws
+# where a binding has not changed, the emulator still re-syncs every bound uniform, storage,
+# vertex and index buffer, and each re-sync starts with a binary search of the buffer list to
+# find the buffer that holds the range. This caches that lookup per binding slot and reuses
+# it while the binding's range and the buffer list are unchanged; any buffer added, removed,
+# joined or evicted bumps a generation number that invalidates every cached lookup. The
+# memory sync itself (LRU touch, virtual-buffer copy, dirty tracking) still runs on every draw,
+# so data stays exactly as fresh as before. All buffer list changes happen on the GPU thread.
+(ROOT / "src/Ryujinx.Graphics.Gpu/Memory/BufferBindingCache.cs").write_text("""using Ryujinx.Common.Logging;
+using System;
+using System.Threading;
+
+namespace Ryujinx.Graphics.Gpu.Memory
+{
+    /// <summary>
+    /// Experimental: reuse the buffer found for an unchanged binding instead of searching the
+    /// buffer list again on every draw. Controlled by MELONX_BUFFER_BINDING_CACHE (default off).
+    /// </summary>
+    static class BufferBindingCache
+    {
+        private static int _configured;
+
+        public static bool Enabled { get; private set; }
+
+        public static void Configure()
+        {
+            if (Interlocked.Exchange(ref _configured, 1) != 0)
+            {
+                return;
+            }
+
+            Enabled = Environment.GetEnvironmentVariable("MELONX_BUFFER_BINDING_CACHE") == "1";
+
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: buffer binding cache={Enabled}.");
+        }
+    }
+
+    /// <summary>
+    /// The buffer that held a binding's range when it was last looked up.
+    /// </summary>
+    struct BufferBindingCacheEntry
+    {
+        public BufferCache Cache;
+        public Buffer Buffer;
+        public ulong Address;
+        public ulong Size;
+        public int Generation;
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """        private void AddBuffer(Buffer buffer)
+        {
+            _buffers.Add(buffer);""",
+    """        // Bumped whenever the buffer list changes; invalidates cached binding lookups.
+        private int _bindingGeneration;
+
+        private void AddBuffer(Buffer buffer)
+        {
+            _bindingGeneration++;
+            _buffers.Add(buffer);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """        private void RemoveBuffers(Buffer[] buffers)
+        {
+            _buffers.RemoveRange(buffers[0], buffers[^1]);""",
+    """        private void RemoveBuffers(Buffer[] buffers)
+        {
+            _bindingGeneration++;
+            _buffers.RemoveRange(buffers[0], buffers[^1]);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """                if (buffer != protectedBuffer && buffer.CanEvict())
+                {
+                    _buffers.Remove(buffer);""",
+    """                if (buffer != protectedBuffer && buffer.CanEvict())
+                {
+                    _bindingGeneration++;
+                    _buffers.Remove(buffer);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """        private void SynchronizeBufferRange(ulong address, ulong size, bool copyBackVirtual)
+        {""",
+    """        /// <summary>
+        /// Same as <see cref="SynchronizeBufferRange(MultiRange)"/>, but reuses the buffer found for the
+        /// binding last time while its range and the buffer list are unchanged.
+        /// </summary>
+        public void SynchronizeBufferRangeCached(MultiRange range, ref BufferBindingCacheEntry entry)
+        {
+            if (range.Count != 1)
+            {
+                SynchronizeBufferRange(range);
+                return;
+            }
+
+            MemoryRange subRange = range.GetSubRange(0);
+            ulong address = subRange.Address;
+            ulong size = subRange.Size;
+
+            if (size == 0 || address == MemoryManager.PteUnmapped)
+            {
+                return;
+            }
+
+            Buffer buffer = entry.Buffer;
+
+            if (buffer == null ||
+                entry.Cache != this ||
+                entry.Generation != _bindingGeneration ||
+                entry.Address != address ||
+                entry.Size != size)
+            {
+                buffer = GetOrCreateBuffer(address, size, BufferStage.None);
+
+                if (buffer == null)
+                {
+                    entry = default;
+                    SynchronizeBufferRange(range);
+                    return;
+                }
+
+                entry.Cache = this;
+                entry.Buffer = buffer;
+                entry.Address = address;
+                entry.Size = size;
+                entry.Generation = _bindingGeneration;
+            }
+
+            Touch(buffer);
+            buffer.CopyFromDependantVirtualBuffers();
+            buffer.SynchronizeMemory(address, size);
+        }
+
+        private void SynchronizeBufferRange(ulong address, ulong size, bool copyBackVirtual)
+        {"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """        private readonly BufferAssignment[] _ranges;
+""",
+    """        private readonly BufferAssignment[] _ranges;
+
+        private BufferBindingCacheEntry _indexSyncCache;
+        private readonly BufferBindingCacheEntry[] _vertexSyncCache = new BufferBindingCacheEntry[Constants.TotalVertexBuffers];
+        private BufferBindingCacheEntry[] _gpUniformSyncCache;
+        private BufferBindingCacheEntry[] _gpStorageSyncCache;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            _context = context;
+            _channel = channel;
+
+            _indexBuffer.Range = new MultiRange(MemoryManager.PteUnmapped, 0UL);""",
+    """            _context = context;
+            _channel = channel;
+
+            BufferBindingCache.Configure();
+
+            _indexBuffer.Range = new MultiRange(MemoryManager.PteUnmapped, 0UL);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """                else if (!_indexBuffer.Range.IsUnmapped)
+                {
+                    bufferCache.SynchronizeBufferRange(_indexBuffer.Range);
+                }""",
+    """                else if (!_indexBuffer.Range.IsUnmapped)
+                {
+                    if (BufferBindingCache.Enabled)
+                    {
+                        bufferCache.SynchronizeBufferRangeCached(_indexBuffer.Range, ref _indexSyncCache);
+                    }
+                    else
+                    {
+                        bufferCache.SynchronizeBufferRange(_indexBuffer.Range);
+                    }
+                }"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """                    bufferCache.SynchronizeBufferRange(vb.Range);
+""",
+    """                    if (BufferBindingCache.Enabled)
+                    {
+                        bufferCache.SynchronizeBufferRangeCached(vb.Range, ref _vertexSyncCache[index]);
+                    }
+                    else
+                    {
+                        bufferCache.SynchronizeBufferRange(vb.Range);
+                    }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """        private void UpdateBuffers(BuffersPerStage[] bindings)
+        {
+            for (ShaderStage stage = ShaderStage.Vertex; stage <= ShaderStage.Fragment; stage++)
+            {
+                ref BuffersPerStage buffers = ref bindings[(int)stage - 1];
+
+                for (int index = 0; index < buffers.Count; index++)
+                {
+                    ref BufferDescriptor binding = ref buffers.Bindings[index];
+
+                    BufferBounds bounds = buffers.Buffers[binding.Slot];
+
+                    if (bounds.IsUnmapped)
+                    {
+                        continue;
+                    }
+
+                    _channel.MemoryManager.Physical.BufferCache.SynchronizeBufferRange(bounds.Range);
+                }
+            }
+        }""",
+    """        private void UpdateBuffers(BuffersPerStage[] bindings)
+        {
+            BufferBindingCacheEntry[] syncCache = null;
+
+            if (BufferBindingCache.Enabled)
+            {
+                int slots = bindings[0].Buffers.Length;
+
+                syncCache = ReferenceEquals(bindings, _gpUniformBuffers)
+                    ? _gpUniformSyncCache ??= new BufferBindingCacheEntry[Constants.ShaderStages * slots]
+                    : _gpStorageSyncCache ??= new BufferBindingCacheEntry[Constants.ShaderStages * slots];
+            }
+
+            for (ShaderStage stage = ShaderStage.Vertex; stage <= ShaderStage.Fragment; stage++)
+            {
+                ref BuffersPerStage buffers = ref bindings[(int)stage - 1];
+
+                for (int index = 0; index < buffers.Count; index++)
+                {
+                    ref BufferDescriptor binding = ref buffers.Bindings[index];
+
+                    BufferBounds bounds = buffers.Buffers[binding.Slot];
+
+                    if (bounds.IsUnmapped)
+                    {
+                        continue;
+                    }
+
+                    if (syncCache != null)
+                    {
+                        int cacheIndex = ((int)stage - 1) * buffers.Buffers.Length + binding.Slot;
+
+                        _channel.MemoryManager.Physical.BufferCache.SynchronizeBufferRangeCached(bounds.Range, ref syncCache[cacheIndex]);
+                    }
+                    else
+                    {
+                        _channel.MemoryManager.Physical.BufferCache.SynchronizeBufferRange(bounds.Range);
+                    }
+                }
+            }
+        }"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_GUEST_CPU_PROFILE", (nativeSettingsManager.experimentalGuestCpuProfile(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_GUEST_CPU_PROFILE", (nativeSettingsManager.experimentalGuestCpuProfile(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_BUFFER_BINDING_CACHE", (nativeSettingsManager.experimentalBufferBindingCache(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Buffer Binding Cache", icon: "square.stack.3d.up",
+                                isOn: nativeSettingsManager.experimentalBufferBindingCache(false).projectedValue,
+                                info: "Experimental: skips repeating the buffer search for unchanged bindings on every draw, to cut GPU-thread time in draw-heavy scenes. Buffer data is still checked on every draw. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferBindingCache.cs", "MELONX_BUFFER_BINDING_CACHE")
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs", "public void SynchronizeBufferRangeCached(MultiRange range, ref BufferBindingCacheEntry entry)")
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "SynchronizeBufferRangeCached(bounds.Range, ref syncCache[cacheIndex]);")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalBufferBindingCache(false).projectedValue")
