@@ -4974,3 +4974,138 @@ assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferBindingCache.cs", "MELONX
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs", "public void SynchronizeBufferRangeCached(MultiRange range, ref BufferBindingCacheEntry entry)")
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "SynchronizeBufferRangeCached(bounds.Range, ref syncCache[cacheIndex]);")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalBufferBindingCache(false).projectedValue")
+
+# Patch 58: Parallel Pipeline Cache Load (MELONX_PARALLEL_CACHE_LOAD, default off).
+# The first launch after an install spent up to four minutes at ~4% CPU in "Vulkan pipeline
+# cache initialized": the main snapshot and five worker snapshots are handed to MoltenVK one
+# after another. With the toggle on, all six are created at once on the thread pool (each
+# cache is a separate Vulkan object, so creation is independent). Off keeps the sequential load.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            long mainSnapshotBytes;
+            PipelineCache mainCache;
+
+            using (MappedSnapshot mainSnapshot = OpenSnapshot(mainCachePath, MainCacheBudget))
+            {
+                mainSnapshotBytes = mainSnapshot?.Length ?? 0;
+                mainCache = CreateCache(mainSnapshot, "main");
+            }
+
+            _mainState = new(
+                mainCache,
+                mainCachePath,
+                "main",
+                MainCacheBudget,
+                mainSnapshotBytes);
+
+            int loadedWorkerCaches = 0;
+            
+            for (int index = 0; index < workerCount; index++)
+            {
+                using MappedSnapshot workerSnapshot = OpenSnapshot(workerCachePaths[index], workerBudget);
+
+                if (workerSnapshot != null)
+                {
+                    loadedWorkerCaches++;
+                }
+
+                string description = $"worker {index}";
+
+                _workerStates[index] = new(
+                    CreateCache(workerSnapshot, description),
+                    workerCachePaths[index],
+                    description,
+                    workerBudget,
+                    workerSnapshot?.Length ?? 0);
+            }
+""",
+    """            bool parallelLoad = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_PARALLEL_CACHE_LOAD", false);
+            long loadStart = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            // Slot workerCount is the main cache; the others are the worker shards.
+            PipelineCache[] loadedCaches = new PipelineCache[workerCount + 1];
+            long[] loadedBytes = new long[workerCount + 1];
+
+            void LoadSlot(int slot)
+            {
+                bool isMain = slot == workerCount;
+
+                using MappedSnapshot snapshot = OpenSnapshot(isMain ? mainCachePath : workerCachePaths[slot], isMain ? MainCacheBudget : workerBudget);
+
+                loadedBytes[slot] = snapshot?.Length ?? 0;
+                loadedCaches[slot] = CreateCache(snapshot, isMain ? "main" : $"worker {slot}");
+            }
+
+            if (parallelLoad)
+            {
+                try
+                {
+                    System.Threading.Tasks.Parallel.For(0, workerCount + 1, LoadSlot);
+                }
+                catch (AggregateException exception) when (exception.InnerExceptions.Count >= 1)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception.InnerExceptions[0]).Throw();
+                }
+            }
+            else
+            {
+                LoadSlot(workerCount);
+
+                for (int index = 0; index < workerCount; index++)
+                {
+                    LoadSlot(index);
+                }
+            }
+
+            long mainSnapshotBytes = loadedBytes[workerCount];
+
+            _mainState = new(
+                loadedCaches[workerCount],
+                mainCachePath,
+                "main",
+                MainCacheBudget,
+                mainSnapshotBytes);
+
+            int loadedWorkerCaches = 0;
+
+            for (int index = 0; index < workerCount; index++)
+            {
+                if (loadedBytes[index] != 0)
+                {
+                    loadedWorkerCaches++;
+                }
+
+                _workerStates[index] = new(
+                    loadedCaches[index],
+                    workerCachePaths[index],
+                    $"worker {index}",
+                    workerBudget,
+                    loadedBytes[index]);
+            }
+
+            Logger.Notice.PrintMsg(
+                LogClass.Gpu,
+                $"DIAGNOSTICS: parallel pipeline cache load={parallelLoad}; {workerCount + 1} caches loaded in {System.Diagnostics.Stopwatch.GetElapsedTime(loadStart).TotalMilliseconds:F0} ms.");
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_BUFFER_BINDING_CACHE", (nativeSettingsManager.experimentalBufferBindingCache(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_BUFFER_BINDING_CACHE", (nativeSettingsManager.experimentalBufferBindingCache(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_PARALLEL_CACHE_LOAD", (nativeSettingsManager.experimentalParallelCacheLoad(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Parallel Pipeline Cache Load", icon: "square.stack.3d.down.right",
+                                isOn: nativeSettingsManager.experimentalParallelCacheLoad(false).projectedValue,
+                                info: "Experimental: loads the six saved Vulkan pipeline caches at the same time instead of one after another, to shorten the first launch after an install or update. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "MELONX_PARALLEL_CACHE_LOAD")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "System.Threading.Tasks.Parallel.For(0, workerCount + 1, LoadSlot);")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalParallelCacheLoad(false).projectedValue")
