@@ -8537,3 +8537,96 @@ add_experimental_toggle(
     "Experimental: tells the .NET memory manager to do full clean-ups in the background while a game runs, instead of pausing the emulator's threads for them, unless memory runs low. Aimed at occasional one-frame hitches. Can use a little more memory. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Cpu/LightningJit/Translator.cs", "GcLatency.Configure();")
+
+# Patch 82: Early Frame Submit (MELONX_EARLY_FRAME_SUBMIT, default off).
+# At the end of each frame the render thread first waits for a free screen image (swapchain acquire)
+# and only then submits the frame's last batch of GPU commands. While it waits, which happens when the
+# GPU or the display is behind (and more with Frame Pacing holding images until their time), the GPU
+# has none of that work. With the toggle on, the pending commands are submitted before the wait.
+# Time spent waiting for a screen image is logged every 30 s with the toggle off as well.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """        private bool _colorSpacePassthroughEnabled;
+""",
+    """        private bool _colorSpacePassthroughEnabled;
+
+        // Early frame submit (experimental) and acquire-wait statistics.
+        private readonly bool _earlyFrameSubmit = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_EARLY_FRAME_SUBMIT", false);
+        private long _acquireWaitTicks;
+        private long _acquireWaitMaxTicks;
+        private long _acquireCount;
+        private long _acquireReportTicks;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: supersampled output={_supersampleOutput}.");
+""",
+    """            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: supersampled output={_supersampleOutput}.");
+            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: early frame submit={_earlyFrameSubmit}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            uint nextImage = 0;
+            int semaphoreIndex = _frameIndex++ % _imageAvailableSemaphores.Length;
+
+            while (true)
+            {
+""",
+    """            uint nextImage = 0;
+            int semaphoreIndex = _frameIndex++ % _imageAvailableSemaphores.Length;
+
+            if (_earlyFrameSubmit)
+            {
+                // Let the GPU start on the frame's remaining work while we wait for a screen image.
+                _gd.FlushAllCommands();
+            }
+
+            long acquireStart = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            while (true)
+            {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            Image swapchainImage = _swapchainImages[nextImage];
+
+            _gd.FlushAllCommands();
+""",
+    """            long acquireEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+            long acquireTicks = acquireEnd - acquireStart;
+            _acquireWaitTicks += acquireTicks;
+            _acquireWaitMaxTicks = Math.Max(_acquireWaitMaxTicks, acquireTicks);
+            _acquireCount++;
+
+            if (_acquireReportTicks == 0)
+            {
+                _acquireReportTicks = acquireEnd;
+            }
+            else if (acquireEnd - _acquireReportTicks >= 30 * System.Diagnostics.Stopwatch.Frequency)
+            {
+                double frequencyMs = System.Diagnostics.Stopwatch.Frequency / 1000.0;
+                Ryujinx.Common.Logging.Logger.Notice.Print(
+                    Ryujinx.Common.Logging.LogClass.Gpu,
+                    $"DIAGNOSTICS: screen image waits over 30 s: {_acquireCount} frames, avg {_acquireWaitTicks / frequencyMs / _acquireCount:F2} ms, max {_acquireWaitMaxTicks / frequencyMs:F1} ms, total {_acquireWaitTicks / frequencyMs:F0} ms (early submit={_earlyFrameSubmit}).");
+                _acquireWaitTicks = 0;
+                _acquireWaitMaxTicks = 0;
+                _acquireCount = 0;
+                _acquireReportTicks = acquireEnd;
+            }
+
+            Image swapchainImage = _swapchainImages[nextImage];
+
+            _gd.FlushAllCommands();
+"""
+)
+add_experimental_toggle(
+    "MELONX_EARLY_FRAME_SUBMIT",
+    "experimentalEarlyFrameSubmit",
+    "Early Frame Submit",
+    "paperplane",
+    "Experimental: sends the end of each frame's GPU work before waiting for a free screen image, instead of after, so the GPU is not left idle while the emulator waits for the display. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "// Let the GPU start on the frame's remaining work while we wait for a screen image.")
