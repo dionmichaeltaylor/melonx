@@ -8431,3 +8431,109 @@ add_experimental_toggle(
     "Experimental: converts large textures from the Switch GPU's memory layout on several CPU cores at once instead of one, so the frame waits less when new textures load. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Texture/LayoutConverter.cs", "if (ParallelDeswizzle && (long)stride * h * sd * layers >= ParallelThresholdBytes)")
+
+# Patch 81: Low-Latency GC (MELONX_GC_LOW_LATENCY, default off).
+# The emulator's own managed code (GPU command processing, shader and pipeline bookkeeping, services)
+# allocates continuously. In the default Interactive mode a full (gen2) collection can block every
+# managed thread, the GPU and render threads included, for one frame or more. With the toggle on, the
+# GC runs in SustainedLowLatency mode while a game runs: full collections happen in the background
+# unless memory runs low. Collections and total GC pause time are logged every 60 s with the toggle
+# off as well, so the two can be compared.
+(ROOT / "src/Ryujinx.Cpu/LightningJit/GcLatency.cs").write_text("""using Ryujinx.Common.Logging;
+using System;
+using System.Runtime;
+using System.Threading;
+
+namespace Ryujinx.Cpu.LightningJit
+{
+    /// <summary>
+    /// Experimental: SustainedLowLatency GC while a game runs, and GC statistics every 60 s.
+    /// Controlled by MELONX_GC_LOW_LATENCY (default off).
+    /// </summary>
+    static class GcLatency
+    {
+        private const int ReportIntervalMs = 60_000;
+
+        private static readonly object _lock = new();
+        private static Timer _timer;
+        private static bool _changedMode;
+        private static int _lastGen0;
+        private static int _lastGen1;
+        private static int _lastGen2;
+        private static double _lastPauseMs;
+
+        public static void Configure()
+        {
+            bool enabled = Environment.GetEnvironmentVariable("MELONX_GC_LOW_LATENCY") == "1";
+
+            lock (_lock)
+            {
+                try
+                {
+                    if (enabled)
+                    {
+                        GCSettings.LatencyMode = GCLatencyMode.SustainedLowLatency;
+                        _changedMode = true;
+                    }
+                    else if (_changedMode)
+                    {
+                        // Turned off since an earlier game in this app session.
+                        GCSettings.LatencyMode = GCLatencyMode.Interactive;
+                        _changedMode = false;
+                    }
+                }
+                catch (Exception exception) when (exception is ArgumentOutOfRangeException or InvalidOperationException or PlatformNotSupportedException)
+                {
+                    Logger.Warning?.Print(LogClass.Cpu, $"DIAGNOSTICS: could not set the GC latency mode: {exception.Message}");
+                }
+
+                if (_timer == null)
+                {
+                    _lastGen0 = GC.CollectionCount(0);
+                    _lastGen1 = GC.CollectionCount(1);
+                    _lastGen2 = GC.CollectionCount(2);
+                    _lastPauseMs = GC.GetTotalPauseDuration().TotalMilliseconds;
+                    _timer = new Timer(Report, null, ReportIntervalMs, ReportIntervalMs);
+                }
+            }
+
+            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: low-latency GC={enabled}; latency mode now {GCSettings.LatencyMode}, gc={(GCSettings.IsServerGC ? "server" : "workstation")}, background={(AppContext.TryGetSwitch("System.GC.Concurrent", out bool concurrent) ? concurrent.ToString() : "default")}.");
+        }
+
+        private static void Report(object _)
+        {
+            int gen0 = GC.CollectionCount(0);
+            int gen1 = GC.CollectionCount(1);
+            int gen2 = GC.CollectionCount(2);
+            double pauseMs = GC.GetTotalPauseDuration().TotalMilliseconds;
+
+            Logger.Notice.Print(
+                LogClass.Cpu,
+                $"DIAGNOSTICS: GC over 60 s gen0={gen0 - _lastGen0}, gen1={gen1 - _lastGen1}, gen2={gen2 - _lastGen2}, pause={pauseMs - _lastPauseMs:F0} ms, heap={GC.GetTotalMemory(false) / 1048576.0:F0} MiB, mode={GCSettings.LatencyMode}.");
+
+            _lastGen0 = gen0;
+            _lastGen1 = gen1;
+            _lastGen2 = gen2;
+            _lastPauseMs = pauseMs;
+        }
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/Translator.cs",
+    """            GuestCpuProfiler.Configure();
+            JitWarmStart.Configure();
+""",
+    """            GuestCpuProfiler.Configure();
+            JitWarmStart.Configure();
+            GcLatency.Configure();
+"""
+)
+add_experimental_toggle(
+    "MELONX_GC_LOW_LATENCY",
+    "experimentalGcLowLatency",
+    "Low-Latency GC",
+    "trash.slash",
+    "Experimental: tells the .NET memory manager to do full clean-ups in the background while a game runs, instead of pausing the emulator's threads for them, unless memory runs low. Aimed at occasional one-frame hitches. Can use a little more memory. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Cpu/LightningJit/Translator.cs", "GcLatency.Configure();")
