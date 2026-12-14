@@ -7267,3 +7267,328 @@ add_experimental_toggle(
     "Experimental: while the iPad is hot (thermal state Serious or Critical), turns off the spin waits and pauses background pipeline building so less power goes to work the game is not waiting on. Also lets Adaptive Resolution lower its ceiling while hot. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Common/ThermalGuard.cs", "public static bool Constrained => Enabled && _state >= Serious;")
+
+# Patch 74: Adaptive Resolution (MELONX_ADAPTIVE_RESOLUTION, default off).
+# Holds the game's frame rate (30, or 60 for a game measured running at 60) at the highest
+# resolution scale that keeps it. The configured Resolution Scale is the ceiling and 1x the floor.
+# Frame rate is measured over 2 s windows of presented frames; a gap in presents (loading) discards
+# the window. After 4 s below target the scale drops 0.25; after 20 s at target it rises 0.25.
+# A drop that brings no frame-rate gain within 6 s is undone (the limit was not the GPU) and drops
+# are held off for 2 minutes; a rise that costs frame rate is undone and rises are held off for 3,
+# 6, then 12 minutes. With Thermal Guard on, the ceiling is 0.25 lower at Serious and 1x at
+# Critical. Changing Resolution Scale in-game resets the ceiling. Ryujinx rescales render targets
+# when the scale changes, so each step can cost one short hitch; steps are at least 8 s apart.
+(ROOT / "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs").write_text("""using Ryujinx.Common;
+using Ryujinx.Common.Logging;
+using System;
+using System.Diagnostics;
+
+namespace Ryujinx.Graphics.Gpu
+{
+    /// <summary>
+    /// Experimental: steps the resolution scale to hold the game's frame rate.
+    /// Controlled by MELONX_ADAPTIVE_RESOLUTION (default off). Runs on the GPU thread.
+    /// </summary>
+    static class AdaptiveResolution
+    {
+        private const float Step = 0.25f;
+        private const float Floor = 1.0f;
+        private const double WindowSeconds = 2.0;
+        private const double GapSeconds = 1.0;
+        private const int LowWindowsToStepDown = 2;
+        private const int HighWindowsToStepUp = 10;
+        private const int VerifyWindows = 3;
+        private const double MinChangeIntervalSeconds = 8;
+        private const double NoGainHoldSeconds = 120;
+        private const double FailedRaiseHoldSeconds = 180;
+        private const double LowFraction = 0.93;
+        private const double HighFraction = 0.98;
+
+        private enum Verify
+        {
+            None,
+            AfterDown,
+            AfterUp,
+        }
+
+        public static bool Enabled { get; private set; }
+
+        private static bool BoostAllowed => false;
+        private static float BoostRange => 0f;
+
+        private static bool _started;
+        private static float _configuredScale;
+        private static float _appliedScale;
+        private static long _windowStart;
+        private static long _lastPresent;
+        private static int _windowFrames;
+        private static int _low;
+        private static int _high;
+        private static int _fastWindows;
+        private static double _targetFps;
+        private static long _lastChange;
+        private static long _downHeldUntil;
+        private static long _upHeldUntil;
+        private static int _failedRaises;
+        private static Verify _verify;
+        private static int _verifyWindows;
+        private static double _verifyFpsSum;
+        private static double _baselineFps;
+        private static float _previousScale;
+        private static long _changes;
+
+        public static void Configure()
+        {
+            Enabled = Environment.GetEnvironmentVariable("MELONX_ADAPTIVE_RESOLUTION") == "1";
+            _started = false;
+            _targetFps = 30;
+            _fastWindows = 0;
+            _failedRaises = 0;
+            _changes = 0;
+            _verify = Verify.None;
+            _downHeldUntil = 0;
+            _upHeldUntil = 0;
+
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: adaptive resolution={Enabled}{(Enabled ? $" (floor {Floor}x, steps of {Step}x, ceiling = Resolution Scale{(BoostAllowed ? $" + {BoostRange}x headroom boost" : "")})" : "")}.");
+        }
+
+        private static double Seconds(long from, long to) => (to - from) / (double)Stopwatch.Frequency;
+
+        private static long After(long now, double seconds) => now + (long)(seconds * Stopwatch.Frequency);
+
+        /// <summary>
+        /// Called on the GPU thread for each presented guest frame, before it is presented.
+        /// </summary>
+        public static void OnPresent()
+        {
+            long now = Stopwatch.GetTimestamp();
+
+            if (!_started)
+            {
+                _started = true;
+                _configuredScale = GraphicsConfig.ResScale;
+                _appliedScale = _configuredScale;
+                _windowStart = now;
+                _lastPresent = now;
+                _windowFrames = 0;
+                _low = 0;
+                _high = 0;
+                _lastChange = now;
+
+                Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: graphics config at first frame res-scale={GraphicsConfig.ResScale}x, max-anisotropy={GraphicsConfig.MaxAnisotropy}, fast-gpu-time={GraphicsConfig.FastGpuTime}, macro-hle={GraphicsConfig.EnableMacroHLE}, fast-2d-copy={GraphicsConfig.Fast2DCopy}, shader-cache={GraphicsConfig.EnableShaderCache}.");
+                return;
+            }
+
+            if (!Enabled)
+            {
+                return;
+            }
+
+            if (GraphicsConfig.ResScale != _appliedScale)
+            {
+                Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: adaptive resolution: Resolution Scale changed to {GraphicsConfig.ResScale}x; using it as the new ceiling.");
+                _configuredScale = GraphicsConfig.ResScale;
+                _appliedScale = _configuredScale;
+                _verify = Verify.None;
+                _low = 0;
+                _high = 0;
+                _lastChange = now;
+            }
+
+            double sinceLast = Seconds(_lastPresent, now);
+            _lastPresent = now;
+
+            if (sinceLast > GapSeconds)
+            {
+                // Loading or paused: not a measure of rendering speed.
+                _windowStart = now;
+                _windowFrames = 0;
+                _low = 0;
+                _high = 0;
+                return;
+            }
+
+            _windowFrames++;
+
+            double elapsed = Seconds(_windowStart, now);
+
+            if (elapsed < WindowSeconds)
+            {
+                return;
+            }
+
+            double fps = _windowFrames / elapsed;
+            _windowFrames = 0;
+            _windowStart = now;
+
+            Evaluate(fps, now);
+        }
+
+        private static float GetCeiling()
+        {
+            float ceiling = _configuredScale + (BoostAllowed ? BoostRange : 0f);
+
+            if (ThermalGuard.Enabled)
+            {
+                int state = ThermalGuard.State;
+
+                if (state >= ThermalGuard.Critical)
+                {
+                    ceiling = Floor;
+                }
+                else if (state == ThermalGuard.Serious)
+                {
+                    ceiling -= Step;
+                }
+            }
+
+            return Math.Max(GetFloor(), ceiling);
+        }
+
+        private static float GetFloor() => Math.Min(Floor, _configuredScale);
+
+        private static void Evaluate(double fps, long now)
+        {
+            if (fps > 45)
+            {
+                if (++_fastWindows >= 3 && _targetFps < 60)
+                {
+                    _targetFps = 60;
+                    Logger.Notice.Print(LogClass.Gpu, "DIAGNOSTICS: adaptive resolution: game runs at 60 fps; holding 60.");
+                }
+            }
+            else
+            {
+                _fastWindows = 0;
+            }
+
+            double low = _targetFps * LowFraction;
+            double high = _targetFps * HighFraction;
+            float ceiling = GetCeiling();
+            float floor = GetFloor();
+
+            if (_verify != Verify.None)
+            {
+                _verifyFpsSum += fps;
+                _verifyWindows++;
+
+                if (_verify == Verify.AfterUp && fps < low)
+                {
+                    _failedRaises++;
+                    double hold = FailedRaiseHoldSeconds * (1 << Math.Min(_failedRaises - 1, 2));
+                    _upHeldUntil = After(now, hold);
+                    _verify = Verify.None;
+                    Apply(_previousScale, now, $"the rise cost frame rate ({fps:F1} fps); no rises for {hold:F0} s");
+                    return;
+                }
+
+                if (_verifyWindows < VerifyWindows)
+                {
+                    return;
+                }
+
+                double average = _verifyFpsSum / _verifyWindows;
+                Verify finished = _verify;
+                _verify = Verify.None;
+
+                if (finished == Verify.AfterDown && average < low && average < _baselineFps + 1.0)
+                {
+                    _downHeldUntil = After(now, NoGainHoldSeconds);
+                    Apply(_previousScale, now, $"no frame-rate gain ({_baselineFps:F1} -> {average:F1} fps), so the GPU was not the limit; no drops for {NoGainHoldSeconds:F0} s");
+                }
+
+                return;
+            }
+
+            if (_appliedScale > ceiling)
+            {
+                Apply(ceiling, now, $"thermal state {ThermalGuard.Describe(ThermalGuard.State)} lowers the ceiling");
+                return;
+            }
+
+            if (fps < low)
+            {
+                _low++;
+                _high = 0;
+            }
+            else if (fps >= high)
+            {
+                _high++;
+                _low = 0;
+            }
+            else
+            {
+                _low = 0;
+                _high = 0;
+            }
+
+            bool settled = Seconds(_lastChange, now) >= MinChangeIntervalSeconds;
+
+            if (settled && _low >= LowWindowsToStepDown && _appliedScale > floor && now >= _downHeldUntil)
+            {
+                _previousScale = _appliedScale;
+                _baselineFps = fps;
+                Apply(Math.Max(floor, _appliedScale - Step), now, $"{fps:F1} fps, below {_targetFps:F0}");
+                _verify = Verify.AfterDown;
+            }
+            else if (settled && _high >= HighWindowsToStepUp && _appliedScale < ceiling && now >= _upHeldUntil)
+            {
+                _previousScale = _appliedScale;
+                _baselineFps = fps;
+                Apply(Math.Min(ceiling, _appliedScale + Step), now, $"{HighWindowsToStepUp * WindowSeconds:F0} s at {_targetFps:F0} fps");
+                _verify = Verify.AfterUp;
+            }
+        }
+
+        private static void Apply(float scale, long now, string reason)
+        {
+            float previous = _appliedScale;
+
+            if (scale == previous)
+            {
+                return;
+            }
+
+            GraphicsConfig.ResScale = scale;
+            _appliedScale = scale;
+            _lastChange = now;
+            _low = 0;
+            _high = 0;
+            _verifyWindows = 0;
+            _verifyFpsSum = 0;
+            _changes++;
+
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: adaptive resolution {previous:0.00}x -> {scale:0.00}x ({reason}); change {_changes}.");
+        }
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """            Ryujinx.Common.ThermalGuard.Configure();
+""",
+    """            Ryujinx.Common.ThermalGuard.Configure();
+            AdaptiveResolution.Configure();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Window.cs",
+    """            if (_frameQueue.TryDequeue(out PresentationTexture pt))
+            {
+                pt.AcquireCallback(_context, pt.UserObj);
+""",
+    """            if (_frameQueue.TryDequeue(out PresentationTexture pt))
+            {
+                AdaptiveResolution.OnPresent();
+
+                pt.AcquireCallback(_context, pt.UserObj);
+"""
+)
+add_experimental_toggle(
+    "MELONX_ADAPTIVE_RESOLUTION",
+    "experimentalAdaptiveResolution",
+    "Adaptive Resolution",
+    "arrow.up.left.and.arrow.down.right",
+    "Experimental: holds the game's frame rate (30 or 60) at the highest resolution that keeps it. Your Resolution Scale is the most it will use and 1x the least; it steps 0.25x at a time, at least 8 seconds apart, and undoes a step that does not help. Set Resolution Scale to the highest you want. Each step can cause one short hitch. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/Window.cs", "AdaptiveResolution.OnPresent();")
