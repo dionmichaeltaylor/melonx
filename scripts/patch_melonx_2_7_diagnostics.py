@@ -5171,3 +5171,38 @@ replace_once(
 assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "experimentalAsyncMetalSubmits")
 assert_contains("src/Ryujinx.Graphics.Vulkan/Effects/MetalFxScalingFilter.cs", "_available = !asyncMetalSubmits &&")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalAsyncMetalSubmits(false).projectedValue")
+
+# Patch 60: Metal Heap Allocation (MVK_CONFIG_USE_MTLHEAP=1 at app start, default off).
+# Without heaps MoltenVK allocates a separate Metal resource for every image and buffer the
+# backend creates. With heaps it sub-allocates them from the VkDeviceMemory blocks the backend
+# already allocates, which makes resource creation during streaming cheaper. Read at app start.
+replace_once(
+    "src/MeloNX/MeloNX/UI/MeloNXApp.swift",
+    """    for env in environment { env.set() }
+""",
+    """    let metalHeaps: Bool = NativeSettingsManager.shared.setting(forKey: "experimentalMetalHeaps", default: false).value
+    if metalHeaps {
+        environment.append(.init(string: "MVK_CONFIG_USE_MTLHEAP", value: "1"))
+    }
+
+    for env in environment { env.set() }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """synchronous-queue-submits={Environment.GetEnvironmentVariable("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS") ?? "default"}.");""",
+    """synchronous-queue-submits={Environment.GetEnvironmentVariable("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS") ?? "default"}, use-mtlheap={Environment.GetEnvironmentVariable("MVK_CONFIG_USE_MTLHEAP") ?? "default"}.");"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Metal Heap Allocation", icon: "memorychip",
+                                isOn: nativeSettingsManager.experimentalMetalHeaps(false).projectedValue,
+                                info: "Experimental: MoltenVK places textures and buffers inside larger Metal heaps instead of allocating each one separately, to make resource creation cheaper while the game streams. Takes effect after fully closing and reopening MeloNX.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "MVK_CONFIG_USE_MTLHEAP")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "use-mtlheap=")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalMetalHeaps(false).projectedValue")
