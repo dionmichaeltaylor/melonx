@@ -6834,3 +6834,188 @@ replace_once(
 
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "Monitor.TryEnter(preferredLock, StickyShardWaitMs)")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalStickyCacheShards(false).projectedValue")
+
+# Patch 72: Large Cache Persistence (MELONX_LARGE_CACHE_PERSISTENCE, default off).
+# A worker cache is only written while it is under its 160 MiB persistence window. In AoC (build 135)
+# all five worker caches passed the window 3-8 s after loading, so nothing compiled after that was
+# ever saved and the same pipelines were rebuilt every launch. With the toggle on, a worker cache
+# between the window and its 320 MiB full threshold is still checkpointed, but only during play
+# (never while loading), only from a background compile thread (never one the game is waiting on),
+# at most once per 120 s per cache, only after it has grown 16 MiB past its last save, and at
+# utility QoS. Snapshots up to 320 MiB are loaded at startup. Shutdown saving is unchanged.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/CompileThreadQos.cs",
+    """        public static bool Enabled { get; private set; }
+""",
+    """        public static bool Enabled { get; private set; }
+
+        private const int QosClassDefault = 0x15;
+
+        [LibraryImport("libc")]
+        private static partial nint pthread_self();
+
+        [LibraryImport("libc")]
+        private static partial int pthread_get_qos_class_np(nint thread, out int qosClass, out int relativePriority);
+
+        /// <summary>
+        /// Runs <paramref name="action"/> at utility QoS on Apple platforms, then restores the
+        /// thread's previous class.
+        /// </summary>
+        public static void RunAtUtilityQos(Action action)
+        {
+            bool changed = false;
+            int previous = 0;
+
+            if (OperatingSystem.IsIOS() || OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst())
+            {
+                try
+                {
+                    changed = pthread_get_qos_class_np(pthread_self(), out previous, out _) == 0 &&
+                        pthread_set_qos_class_self_np(QosClassUtility, 0) == 0;
+                }
+                catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException)
+                {
+                    changed = false;
+                }
+            }
+
+            try
+            {
+                action();
+            }
+            finally
+            {
+                if (changed)
+                {
+                    pthread_set_qos_class_self_np(previous != 0 ? previous : QosClassDefault, 0);
+                    _currentClass = 0;
+                }
+            }
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            public long PersistedBytes;
+""",
+    """            public long PersistedBytes;
+
+            /// <summary>
+            /// Time of the last save above the persistence window (Large Cache Persistence).
+            /// </summary>
+            public long LastLargeSaveMs;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """        private long _fullShardUncachedCount;
+""",
+    """        private long _fullShardUncachedCount;
+        private const long LargeSaveIntervalMs = 120_000;
+        private const long LargeSaveMinimumGrowth = 16L * 1024 * 1024;
+        private readonly bool _largePersistence;
+        private long _largeSaveCount;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            _api = api;
+            _device = device;
+            _mainCacheLock = mainCacheLock;
+""",
+    """            _api = api;
+            _device = device;
+            _mainCacheLock = mainCacheLock;
+            // Read before any snapshot is opened: it also raises the largest snapshot loaded.
+            _largePersistence = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_LARGE_CACHE_PERSISTENCE", false);
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: large cache persistence={_largePersistence}{(_largePersistence ? $" (worker caches checkpointed up to the full threshold during play, at most every {LargeSaveIntervalMs / 1000} s each; snapshots up to {RecycleThresholdMultiplier}x budget loaded)" : "")}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """                long maxSnapshotBytes = budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator;
+""",
+    """                long maxSnapshotBytes = _largePersistence
+                    ? budget * RecycleThresholdMultiplier
+                    : budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            // Past the persistence window but under the recycle threshold: keep the cache
+            // live, but do not persist it; the previous snapshot stands.
+            if (size > state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)
+            {
+""",
+    """            // Past the persistence window but under the recycle threshold: keep the cache
+            // live, but do not persist it; the previous snapshot stands.
+            if (size > state.Budget * RecycleBudgetMultiplierNumerator / RecycleBudgetMultiplierDenominator)
+            {
+                if (_largePersistence && TrySaveLargeCache(state, size, force, allowRecycle))
+                {
+                    return;
+                }
+
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """        private unsafe void Recycle(CacheState state, long size)
+""",
+    """        /// <summary>
+        /// Large Cache Persistence: checkpoints a worker cache that is past the persistence window,
+        /// but only from a background compile thread during play and rarely. The caller holds the
+        /// shard's lock, as for any other checkpoint.
+        /// </summary>
+        private bool TrySaveLargeCache(CacheState state, long size, bool force, bool allowRecycle)
+        {
+            if (force || !allowRecycle || state == _mainState || string.IsNullOrEmpty(state.Path) ||
+                BackgroundCompilationScheduler.LoadingPhase || BackgroundCompilationScheduler.IsDemandCompileThread ||
+                size < state.PersistedBytes + LargeSaveMinimumGrowth)
+            {
+                return false;
+            }
+
+            long now = Environment.TickCount64;
+
+            if (state.LastLargeSaveMs != 0 && now - state.LastLargeSaveMs < LargeSaveIntervalMs)
+            {
+                return false;
+            }
+
+            state.LastLargeSaveMs = now;
+
+            long count = Interlocked.Increment(ref _largeSaveCount);
+            Logger.Notice.PrintMsg(
+                LogClass.Gpu,
+                $"DIAGNOSTICS: large cache checkpoint {count}: Vulkan {state.Description} pipeline cache at {FormatSize(size)} " +
+                $"(previous snapshot {FormatSize(state.PersistedBytes)}).");
+
+            CompileThreadQos.RunAtUtilityQos(() => SaveCache(state, size, final: false));
+
+            return true;
+        }
+
+        private unsafe void Recycle(CacheState state, long size)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_STICKY_CACHE_SHARDS", (nativeSettingsManager.experimentalStickyCacheShards(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_STICKY_CACHE_SHARDS", (nativeSettingsManager.experimentalStickyCacheShards(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_LARGE_CACHE_PERSISTENCE", (nativeSettingsManager.experimentalLargeCachePersistence(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Large Cache Persistence", icon: "externaldrive",
+                                isOn: nativeSettingsManager.experimentalLargeCachePersistence(false).projectedValue,
+                                info: "Experimental: keeps saving each pipeline cache file past 160 MB, up to 320 MB, so pipelines built later in a session are kept for the next launch. Saves happen during play at most every 2 minutes per file, on a low-priority background thread, and never while loading. Uses up to about 1.6 GB of storage per game. If you turn this off later, cache files over 160 MB are ignored and rebuilt. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "private bool TrySaveLargeCache(CacheState state, long size, bool force, bool allowRecycle)")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalLargeCachePersistence(false).projectedValue")
