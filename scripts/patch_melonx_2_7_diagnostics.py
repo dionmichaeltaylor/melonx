@@ -5659,3 +5659,163 @@ assert_contains("src/Ryujinx.Cpu/LightningJit/JitWarmStart.cs", "MELONX_JIT_WARM
 assert_contains("src/Ryujinx.Cpu/LightningJit/Translator.cs", "JitWarmStart.Record(this, address, func.GuestCodeLength, mode);")
 assert_contains("src/Ryujinx.Cpu/LightningJit/Translator.cs", "JitWarmStart.OnExecute(this);")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalJitWarmStart(false).projectedValue")
+
+# Patch 62: Compile Burst Lanes (MELONX_COMPILE_BURST, default off).
+# Arrivals (BOTW warps) queue many demanded pipelines at once: build 133 logged demanded-pipeline
+# queue waits, draws skipped while pipelines compiled, and a frame wait after a second of skipped
+# draws. Only two pipeline lanes and one shader lane take demanded work. With the toggle on, two
+# more pipeline lanes and one more shader lane are added that take demanded work only, so they
+# sit idle (blocked) during normal play and never take speculative work.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            _pipelineQueue = new("Pipeline", 1, demandWorkerCount: PipelineDemandWorkerCount);
+""",
+    """            _pipelineQueue = new("Pipeline", 1, demandWorkerCount: PipelineDemandWorkerCount);
+
+            bool compileBurst = ExperimentalFlag("MELONX_COMPILE_BURST", false);
+
+            if (compileBurst)
+            {
+                _pipelineQueue.AddBurstWorkers(2);
+                _shaderQueue.AddBurstWorkers(1);
+            }
+
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: compile burst lanes={compileBurst}{(compileBurst ? " (pipeline +2, shader +1, demanded work only)" : "")}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            private readonly Thread[] _threads;
+            private readonly string _name;
+""",
+    """            private readonly Thread[] _threads;
+            private readonly List<Thread> _burstThreads = new();
+            private readonly string _name;
+            private long _burstJobs;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            public Task Schedule(Action<int> action, bool highPriority, bool demanded = false)
+""",
+    """            /// <summary>
+            /// Adds lanes that only take demanded work, for bursts such as arriving in a new area.
+            /// </summary>
+            public void AddBurstWorkers(int count)
+            {
+                for (int index = 0; index < count; index++)
+                {
+                    int workerIndex = _threads.Length + index;
+
+                    Thread thread = new(() => WorkerLoop(workerIndex, demandOnly: true, burstOnly: true))
+                    {
+                        IsBackground = true,
+                        Name = $"Vulkan {_name} Burst Compile {index}",
+                        Priority = ThreadPriority.Normal,
+                    };
+
+                    _burstThreads.Add(thread);
+                    thread.Start();
+                }
+            }
+
+            public Task Schedule(Action<int> action, bool highPriority, bool demanded = false)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            private void WorkerLoop(int workerIndex, bool demandOnly)
+            {
+""",
+    """            private void WorkerLoop(int workerIndex, bool demandOnly, bool burstOnly = false)
+            {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                        while ((item = TryTake(demandOnly)) == null)
+""",
+    """                        while ((item = TryTake(demandOnly, burstOnly)) == null)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                    item.Execute(workerIndex);
+""",
+    """                    if (burstOnly)
+                    {
+                        long burstJobs = Interlocked.Increment(ref _burstJobs);
+
+                        if ((burstJobs & 63) == 1)
+                        {
+                            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: {_name} burst lanes have taken {burstJobs} demanded jobs.");
+                        }
+                    }
+
+                    item.Execute(workerIndex);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            private WorkItem TryTake(bool demandOnly)
+            {
+                LinkedListNode<WorkItem> node = _demandQueue.First;
+
+                // While the game loads nothing is demanded yet, so demand lanes help with
+                // the shader-cache load instead of idling.
+                if (node == null && (!demandOnly || (_loadingPhase && LoadingParallelCompileEnabled)))
+""",
+    """            private WorkItem TryTake(bool demandOnly, bool burstOnly = false)
+            {
+                LinkedListNode<WorkItem> node = _demandQueue.First;
+
+                // Burst lanes only ever take demanded work.
+                if (node == null && burstOnly)
+                {
+                    return null;
+                }
+
+                // While the game loads nothing is demanded yet, so demand lanes help with
+                // the shader-cache load instead of idling.
+                if (node == null && (!demandOnly || (_loadingPhase && LoadingParallelCompileEnabled)))
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                foreach (Thread thread in _threads)
+                {
+                    thread.Join();
+                }
+""",
+    """                foreach (Thread thread in _threads)
+                {
+                    thread.Join();
+                }
+
+                foreach (Thread thread in _burstThreads)
+                {
+                    thread.Join();
+                }
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_JIT_WARM_START", (nativeSettingsManager.experimentalJitWarmStart(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_JIT_WARM_START", (nativeSettingsManager.experimentalJitWarmStart(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_COMPILE_BURST", (nativeSettingsManager.experimentalCompileBurst(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Compile Burst Lanes", icon: "bolt.horizontal",
+                                isOn: nativeSettingsManager.experimentalCompileBurst(false).projectedValue,
+                                info: "Experimental: adds three compile threads that only pick up shaders and pipelines the game is waiting for, such as when arriving in a new area. They stay idle otherwise. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "_pipelineQueue.AddBurstWorkers(2);")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "TryTake(demandOnly, burstOnly)")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalCompileBurst(false).projectedValue")
