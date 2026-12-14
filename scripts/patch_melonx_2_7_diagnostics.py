@@ -6014,3 +6014,81 @@ replace_once(
 assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "DOTNET_GCgen0size")
 assert_contains("src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs", "gc-pause-ms/s=")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalLargeGcNursery(false).projectedValue")
+
+# Patch 65: Eager GPU Flush (MELONX_EAGER_FLUSH, default off).
+# When the emulated GPU waits on host GPU results (query and buffer readbacks), the backend enters
+# fast-flush mode, submitting work every 1.5 ms so the host GPU starts sooner. It only enters that
+# mode once waits average 1.5 ms per frame and leaves it below 0.1 ms. With the toggle on, it enters
+# at 0.5 ms and leaves below 0.05 ms, so frames with moderate readback waits get early submission.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs",
+    """        public AutoFlushCounter(VulkanRenderer gd)
+        {
+            _gd = gd;
+        }
+""",
+    """        private readonly long _enterThreshold;
+        private readonly long _exitThreshold;
+
+        public AutoFlushCounter(VulkanRenderer gd)
+        {
+            _gd = gd;
+
+            bool eagerFlush = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_EAGER_FLUSH", false);
+
+            _enterThreshold = eagerFlush ? Stopwatch.Frequency / 2000 : _fastFlushEnterThreshold; // 0.5ms
+            _exitThreshold = eagerFlush ? Stopwatch.Frequency / 20000 : _fastFlushExitThreshold; // 0.05ms
+
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: eager GPU flush={eagerFlush}; fast-flush enter-ms={_enterThreshold * 1000.0 / Stopwatch.Frequency:F2}, exit-ms={_exitThreshold * 1000.0 / Stopwatch.Frequency:F2}.");
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs",
+    """            if (_fastFlushMode ? averageWait < _fastFlushExitThreshold : averageWait > _fastFlushEnterThreshold)
+            {
+                _fastFlushMode = !_fastFlushMode;
+                Logger.Debug?.PrintMsg(LogClass.Gpu, $"Switched fast flush mode: ({_fastFlushMode})");
+            }
+""",
+    """            if (_fastFlushMode ? averageWait < _exitThreshold : averageWait > _enterThreshold)
+            {
+                _fastFlushMode = !_fastFlushMode;
+                Logger.Debug?.PrintMsg(LogClass.Gpu, $"Switched fast flush mode: ({_fastFlushMode})");
+
+                if (_enterThreshold != _fastFlushEnterThreshold && ++_modeSwitches <= 64)
+                {
+                    Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: eager GPU flush fast-flush mode {(_fastFlushMode ? "entered" : "left")} at average wait {averageWait * 1000.0 / Stopwatch.Frequency:F2} ms.");
+                }
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs",
+    """        private bool _fastFlushMode;
+""",
+    """        private bool _fastFlushMode;
+        private int _modeSwitches;
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_COMPILE_QOS", (nativeSettingsManager.experimentalCompileQos(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_COMPILE_QOS", (nativeSettingsManager.experimentalCompileQos(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_EAGER_FLUSH", (nativeSettingsManager.experimentalEagerFlush(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Eager GPU Flush", icon: "arrow.up.forward.circle",
+                                isOn: nativeSettingsManager.experimentalEagerFlush(false).projectedValue,
+                                info: "Experimental: when the game waits on GPU results, starts sending GPU work in smaller pieces sooner (from 0.5 ms of waiting per frame instead of 1.5 ms), so results come back earlier. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs", "MELONX_EAGER_FLUSH")
+assert_contains("src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs", "averageWait < _exitThreshold : averageWait > _enterThreshold")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalEagerFlush(false).projectedValue")
