@@ -7019,3 +7019,251 @@ replace_once(
 
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "private bool TrySaveLargeCache(CacheState state, long size, bool force, bool allowRecycle)")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalLargeCachePersistence(false).projectedValue")
+
+# Shared helper for the patches below: one Swift setting, its environment variable and its row.
+def add_experimental_toggle(env, key, title, icon, info):
+    anchor_line = """        setenv("MELONX_LARGE_CACHE_PERSISTENCE", (nativeSettingsManager.experimentalLargeCachePersistence(false).value as Bool) ? "1" : "0", 1)
+"""
+    replace_once(
+        "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+        anchor_line,
+        anchor_line + f"""        setenv("{env}", (nativeSettingsManager.{key}(false).value as Bool) ? "1" : "0", 1)
+"""
+    )
+    replace_once(
+        "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+        """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+        f"""                NativeToggleRow("{title}", icon: "{icon}",
+                                isOn: nativeSettingsManager.{key}(false).projectedValue,
+                                info: "{info}")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+    )
+    assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", f"{key}(false).projectedValue")
+
+
+# Patch 73: Thermal Guard (MELONX_THERMAL_GUARD, default off).
+# The AoC sessions in builds 134-135 reached thermal state Serious at or soon after game start, and
+# the frame-rate dips line up with it. Once the iPad throttles, work that only burns power costs
+# frame rate. With the toggle on, the device thermal state is read every 2 s, and while it is Serious
+# or Critical: the render-thread and full-queue spin waits (patches 66-67) sleep instead, and
+# background pipeline compiles (warm-up nobody is waiting for) pause. Compiles the game is waiting
+# on, and everything during loading, still run. Adaptive Resolution (patch 74) also reads this state.
+(ROOT / "src/Ryujinx.Common/ThermalGuard.cs").write_text("""using Ryujinx.Common.Logging;
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace Ryujinx.Common
+{
+    /// <summary>
+    /// Experimental: the device's thermal state (Apple platforms), read every 2 s.
+    /// Controlled by MELONX_THERMAL_GUARD (default off).
+    /// </summary>
+    public static partial class ThermalGuard
+    {
+        public const int Unknown = -1;
+        public const int Nominal = 0;
+        public const int Fair = 1;
+        public const int Serious = 2;
+        public const int Critical = 3;
+
+        private const string ObjCRuntime = "/usr/lib/libobjc.A.dylib";
+        private const int PollIntervalMs = 2000;
+
+        [LibraryImport(ObjCRuntime, EntryPoint = "objc_getClass", StringMarshalling = StringMarshalling.Utf8)]
+        private static partial nint GetClass(string name);
+
+        [LibraryImport(ObjCRuntime, EntryPoint = "sel_registerName", StringMarshalling = StringMarshalling.Utf8)]
+        private static partial nint RegisterSelector(string name);
+
+        [LibraryImport(ObjCRuntime, EntryPoint = "objc_msgSend")]
+        private static partial nint Send(nint receiver, nint selector);
+
+        private static readonly object _lock = new();
+        private static Timer _timer;
+        private static nint _processInfo;
+        private static nint _thermalStateSelector;
+        private static volatile int _state = Unknown;
+        private static int _constrainedChanges;
+
+        /// <summary>
+        /// True when the guard's own actions (spin waits off, background compiles paused) are enabled.
+        /// </summary>
+        public static bool Enabled { get; private set; }
+
+        /// <summary>
+        /// Last thermal state read, or <see cref="Unknown"/> if it is not being read.
+        /// </summary>
+        public static int State => _state;
+
+        /// <summary>
+        /// True while the guard is enabled and the device is at Serious or Critical.
+        /// </summary>
+        public static bool Constrained => Enabled && _state >= Serious;
+
+        public static void Configure()
+        {
+            Enabled = Environment.GetEnvironmentVariable("MELONX_THERMAL_GUARD") == "1";
+
+            if (Enabled)
+            {
+                StartPolling();
+            }
+
+            Logger.Notice.Print(LogClass.Application, $"DIAGNOSTICS: thermal guard={Enabled}, thermal state={Describe(_state)}.");
+        }
+
+        /// <summary>
+        /// Starts reading the thermal state, if it is not being read already.
+        /// </summary>
+        public static void StartPolling()
+        {
+            if (!(OperatingSystem.IsIOS() || OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()))
+            {
+                return;
+            }
+
+            lock (_lock)
+            {
+                if (_timer != null)
+                {
+                    return;
+                }
+
+                Poll(null);
+                _timer = new Timer(Poll, null, PollIntervalMs, PollIntervalMs);
+            }
+        }
+
+        public static string Describe(int state)
+        {
+            return state switch
+            {
+                Nominal => "Nominal",
+                Fair => "Fair",
+                Serious => "Serious",
+                Critical => "Critical",
+                _ => "unknown",
+            };
+        }
+
+        private static void Poll(object _)
+        {
+            int state;
+
+            try
+            {
+                if (_processInfo == 0)
+                {
+                    nint processInfoClass = GetClass("NSProcessInfo");
+
+                    if (processInfoClass == 0)
+                    {
+                        return;
+                    }
+
+                    _thermalStateSelector = RegisterSelector("thermalState");
+                    _processInfo = Send(processInfoClass, RegisterSelector("processInfo"));
+                }
+
+                state = _processInfo == 0 ? Unknown : (int)Send(_processInfo, _thermalStateSelector);
+            }
+            catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException)
+            {
+                state = Unknown;
+            }
+
+            if (state < Unknown || state > Critical)
+            {
+                state = Unknown;
+            }
+
+            int previous = _state;
+            _state = state;
+
+            if (previous != state)
+            {
+                bool constrained = Enabled && state >= Serious;
+                bool wasConstrained = Enabled && previous >= Serious;
+                string guard = constrained != wasConstrained
+                    ? (constrained ? " (guard active: spin waits off, background compiles paused)" : " (guard released)")
+                    : "";
+
+                if (constrained != wasConstrained)
+                {
+                    Interlocked.Increment(ref _constrainedChanges);
+                }
+
+                Logger.Notice.Print(LogClass.Application, $"DIAGNOSTICS: thermal state {Describe(previous)} -> {Describe(state)}{guard}.");
+            }
+        }
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: GPU profiling flags gpu-thread-profile={profile}, texture-path-timing={DetailEnabled}, texture-pool-counters={PoolCountersEnabled}.");
+""",
+    """            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: GPU profiling flags gpu-thread-profile={profile}, texture-path-timing={DetailEnabled}, texture-pool-counters={PoolCountersEnabled}.");
+            Ryujinx.Common.ThermalGuard.Configure();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs",
+    """                if (_renderSpinWait)
+""",
+    """                if (_renderSpinWait && !Ryujinx.Common.ThermalGuard.Constrained)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs",
+    """                if (_queueFullSpin && Stopwatch.GetTimestamp() - start < _queueFullSpinTicks)
+""",
+    """                if (_queueFullSpin && !Ryujinx.Common.ThermalGuard.Constrained && Stopwatch.GetTimestamp() - start < _queueFullSpinTicks)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                            Monitor.Wait(_queueLock);
+""",
+    """                            if (Ryujinx.Common.ThermalGuard.Constrained)
+                            {
+                                // Background work is paused while hot; look again when the device cools.
+                                Monitor.Wait(_queueLock, 2000);
+                            }
+                            else
+                            {
+                                Monitor.Wait(_queueLock);
+                            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                // Burst lanes only ever take demanded work.
+                if (node == null && burstOnly)
+                {
+                    return null;
+                }
+""",
+    """                // Burst lanes only ever take demanded work.
+                if (node == null && burstOnly)
+                {
+                    return null;
+                }
+
+                // Thermal guard: while the device is hot, work nobody is waiting for waits too.
+                if (node == null && !_loadingPhase && Ryujinx.Common.ThermalGuard.Constrained)
+                {
+                    return null;
+                }
+"""
+)
+add_experimental_toggle(
+    "MELONX_THERMAL_GUARD",
+    "experimentalThermalGuard",
+    "Thermal Guard",
+    "thermometer.medium",
+    "Experimental: while the iPad is hot (thermal state Serious or Critical), turns off the spin waits and pauses background pipeline building so less power goes to work the game is not waiting on. Also lets Adaptive Resolution lower its ceiling while hot. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Common/ThermalGuard.cs", "public static bool Constrained => Enabled && _state >= Serious;")
