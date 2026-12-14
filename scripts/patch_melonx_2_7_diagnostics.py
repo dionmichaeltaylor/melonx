@@ -6092,3 +6092,112 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs", "MELONX_EAGER_FLUSH")
 assert_contains("src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs", "averageWait < _exitThreshold : averageWait > _enterThreshold")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalEagerFlush(false).projectedValue")
+
+# Patch 66: Render Thread Spin Wait (MELONX_RENDER_SPIN_WAIT, default off).
+# The GPU thread hands commands to the render thread through a queue. Each time the render thread
+# empties it, it blocks in the kernel and must be woken for the next command, at ~146,000 draws/s in
+# BOTW. With the toggle on, the render thread first spins for up to 50 microseconds watching the queue,
+# so commands that follow closely are picked up without a sleep and wake-up. It still blocks after that.
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs",
+    """        private int _consumerPtr;
+        private int _commandCount;
+""",
+    """        private int _consumerPtr;
+        private int _commandCount;
+
+        private readonly bool _renderSpinWait = Environment.GetEnvironmentVariable("MELONX_RENDER_SPIN_WAIT") == "1";
+        private readonly long _renderSpinTicks = Stopwatch.Frequency / 20000; // 50us
+        private long _renderSpins;
+        private long _renderSpinHits;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs",
+    """            Ryujinx.Common.Utilities.GameThreadQos.Apply("render");
+            // Power through the render queue until the Gpu thread work is done.
+
+            while (_running)
+            {
+                _galWorkAvailable.Wait();
+""",
+    """            Ryujinx.Common.Utilities.GameThreadQos.Apply("render");
+            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: render thread spin wait={_renderSpinWait}.");
+            // Power through the render queue until the Gpu thread work is done.
+
+            while (_running)
+            {
+                if (_renderSpinWait)
+                {
+                    SpinForWork();
+                }
+
+                _galWorkAvailable.Wait();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs",
+    """        internal SpanRef<T> CopySpan<T>(ReadOnlySpan<T> data) where T : unmanaged
+""",
+    """        /// <summary>
+        /// Watches the queue briefly before the render thread blocks, so closely spaced commands
+        /// do not each need a kernel wake-up.
+        /// </summary>
+        private void SpinForWork()
+        {
+            long deadline = Stopwatch.GetTimestamp() + _renderSpinTicks;
+            bool hit = false;
+
+            while (_running)
+            {
+                if (Volatile.Read(ref _commandCount) > 0 || Volatile.Read(ref _interruptAction) != null)
+                {
+                    hit = true;
+                    break;
+                }
+
+                if (Stopwatch.GetTimestamp() >= deadline)
+                {
+                    break;
+                }
+
+                Thread.SpinWait(16);
+            }
+
+            long spins = ++_renderSpins;
+
+            if (hit)
+            {
+                _renderSpinHits++;
+            }
+
+            if ((spins & 0x3FFFF) == 0)
+            {
+                Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: render thread spin wait found work in {_renderSpinHits * 100.0 / spins:F0}% of {spins} idle waits.");
+            }
+        }
+
+        internal SpanRef<T> CopySpan<T>(ReadOnlySpan<T> data) where T : unmanaged
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_EAGER_FLUSH", (nativeSettingsManager.experimentalEagerFlush(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_EAGER_FLUSH", (nativeSettingsManager.experimentalEagerFlush(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_RENDER_SPIN_WAIT", (nativeSettingsManager.experimentalRenderSpinWait(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Render Thread Spin Wait", icon: "arrow.clockwise",
+                                isOn: nativeSettingsManager.experimentalRenderSpinWait(false).projectedValue,
+                                info: "Experimental: the render thread watches for new GPU commands for up to 50 microseconds before going to sleep, cutting wake-up delays between the GPU and render threads. Uses slightly more power. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs", "MELONX_RENDER_SPIN_WAIT")
+assert_contains("src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs", "private void SpinForWork()")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalRenderSpinWait(false).projectedValue")
