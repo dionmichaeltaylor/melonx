@@ -5109,3 +5109,65 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "MELONX_PARALLEL_CACHE_LOAD")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "System.Threading.Tasks.Parallel.For(0, workerCount + 1, LoadSlot);")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalParallelCacheLoad(false).projectedValue")
+
+# Patch 59: Async Metal Submission (MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0 at app start, default off).
+# BOTW's render thread (GUI.RenderLoop) runs at 43-60% of a core; with synchronous submits MoltenVK
+# encodes each submitted command buffer into Metal on that thread inside vkQueueSubmit. With the
+# toggle on, MoltenVK encodes and commits on its own queue thread instead. MetalFX encodes onto the
+# same Metal queue directly from the render thread, which async submission could reorder, so MetalFX
+# reports itself unavailable (bilinear fallback) while the toggle is on. Read at app start.
+replace_once(
+    "src/MeloNX/MeloNX/UI/MeloNXApp.swift",
+    """    for env in environment { env.set() }
+""",
+    """    let asyncMetalSubmits: Bool = NativeSettingsManager.shared.setting(forKey: "experimentalAsyncMetalSubmits", default: false).value
+    if asyncMetalSubmits {
+        environment.append(.init(string: "MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", value: "0"))
+    }
+
+    for env in environment { env.set() }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            PhysicalDeviceProperties properties = physicalDevice.PhysicalDeviceProperties;
+""",
+    """            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: MoltenVK app-start flags synchronous-queue-submits={Environment.GetEnvironmentVariable("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS") ?? "default"}.");
+
+            PhysicalDeviceProperties properties = physicalDevice.PhysicalDeviceProperties;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Effects/MetalFxScalingFilter.cs",
+    """                _available = _metalDevice != nint.Zero &&
+                    _metalCommandQueue != nint.Zero &&
+                    Invoke(ProbeCallback, ref request);
+""",
+    """                // MetalFX commits its own Metal command buffer on the render thread. With MoltenVK
+                // submitting asynchronously, that could run before the frame it scales.
+                bool asyncMetalSubmits = Environment.GetEnvironmentVariable("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS") == "0";
+
+                if (asyncMetalSubmits)
+                {
+                    Logger.Notice.Print(LogClass.Gpu, "DIAGNOSTICS: MetalFX disabled because Async Metal Submission is on.");
+                }
+
+                _available = !asyncMetalSubmits &&
+                    _metalDevice != nint.Zero &&
+                    _metalCommandQueue != nint.Zero &&
+                    Invoke(ProbeCallback, ref request);
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Async Metal Submission", icon: "arrow.triangle.branch",
+                                isOn: nativeSettingsManager.experimentalAsyncMetalSubmits(false).projectedValue,
+                                info: "Experimental: MoltenVK turns submitted GPU work into Metal commands on its own thread instead of the render thread. MetalFX scaling is turned off while this is on (bilinear is used instead). Takes effect after fully closing and reopening MeloNX.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "experimentalAsyncMetalSubmits")
+assert_contains("src/Ryujinx.Graphics.Vulkan/Effects/MetalFxScalingFilter.cs", "_available = !asyncMetalSubmits &&")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalAsyncMetalSubmits(false).projectedValue")
