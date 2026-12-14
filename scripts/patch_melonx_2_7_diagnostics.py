@@ -7634,3 +7634,326 @@ add_experimental_toggle(
     "Experimental, needs Adaptive Resolution: lets it go up to 1x above your Resolution Scale (3x at most) while the iPad is cool and the game holds its frame rate, and back down when it warms up. Higher scales use much more memory. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs", "private static bool BoostAllowed => _boost && ThermalGuard.State is ThermalGuard.Nominal or ThermalGuard.Fair;")
+
+# Patch 76: Frame Pacing (MELONX_FRAME_PACING, default off).
+# A 30 fps game on a 60 Hz screen looks smooth only if every frame stays up for exactly two
+# refreshes. Frames are presented as soon as they are ready, so one that is ready early shows after
+# one refresh and the next after three (16/50 ms judder) even when the average is 30 fps. With the
+# toggle on, MoltenVK's VK_GOOGLE_display_timing is enabled and each frame is given a present time:
+# the last frame's real display time plus the game's interval (in whole refreshes, measured), a
+# quarter refresh early so it lands on that refresh. A frame that is already late is shown at once,
+# and a frame is never held more than one interval. Games at 60 fps are not paced. Present intervals
+# are logged every 30 s with the toggle off as well (from the present calls) and on (from the
+# display's own timestamps), so the two can be compared.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs",
+    """            string[] enabledExtensions = _requiredExtensions.Union(_desirableExtensions.Intersect(physicalDevice.DeviceExtensions)).ToArray();
+""",
+    """            string[] enabledExtensions = _requiredExtensions.Union(_desirableExtensions.Intersect(physicalDevice.DeviceExtensions)).ToArray();
+
+            // Frame pacing (experimental) needs present times.
+            DisplayTimingEnabled = false;
+
+            if (BackgroundCompilationScheduler.ExperimentalFlag("MELONX_FRAME_PACING", false) &&
+                physicalDevice.IsDeviceExtensionPresent("VK_GOOGLE_display_timing"))
+            {
+                enabledExtensions = [.. enabledExtensions, "VK_GOOGLE_display_timing"];
+                DisplayTimingEnabled = true;
+            }
+
+            Ryujinx.Common.Logging.Logger.Notice.Print(
+                Ryujinx.Common.Logging.LogClass.Gpu,
+                $"DIAGNOSTICS: frame pacing={DisplayTimingEnabled}{(BackgroundCompilationScheduler.ExperimentalFlag("MELONX_FRAME_PACING", false) && !DisplayTimingEnabled ? " (requested, but VK_GOOGLE_display_timing is not available)" : "")}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs",
+    """        private const int QueuesCount = 2;
+""",
+    """        private const int QueuesCount = 2;
+
+        /// <summary>
+        /// True when VK_GOOGLE_display_timing was enabled for frame pacing.
+        /// </summary>
+        internal static bool DisplayTimingEnabled { get; private set; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """        private bool _colorSpacePassthroughEnabled;
+""",
+    """        private bool _colorSpacePassthroughEnabled;
+
+        // Frame pacing (experimental) and present-interval statistics.
+        private const int PastTimingCapacity = 16;
+        private readonly long[] _intervalBuckets = new long[5];
+        private long _lastPresentCallTicks;
+        private long _intervalReportTicks;
+        private double _averagePresentMs;
+        private bool _pacingInitialized;
+        private unsafe delegate* unmanaged<Device, SwapchainKHR, RefreshCycleDurationGOOGLE*, Result> _getRefreshCycleDuration;
+        private unsafe delegate* unmanaged<Device, SwapchainKHR, uint*, PastPresentationTimingGOOGLE*, Result> _getPastPresentationTiming;
+        private ulong _refreshNs = 16_666_667;
+        private uint _pacingPresentId;
+        private uint _anchorPresentId;
+        private ulong _anchorNs;
+        private ulong _lastActualNs;
+        private uint _lastActualId;
+        private long _pacedFrames;
+        private long _latePacedFrames;
+        private long _unpacedFrames;
+        private static double _machNsPerTick;
+
+        [System.Runtime.InteropServices.DllImport("libc")]
+        private static extern ulong mach_absolute_time();
+
+        [System.Runtime.InteropServices.DllImport("libc")]
+        private static extern int mach_timebase_info(out MachTimebaseInfo info);
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct MachTimebaseInfo
+        {
+            public uint Numer;
+            public uint Denom;
+        }
+
+        /// <summary>
+        /// Host time in nanoseconds, the clock Core Animation and MoltenVK present times use.
+        /// </summary>
+        private static ulong HostTimeNs()
+        {
+            if (_machNsPerTick == 0)
+            {
+                _machNsPerTick = mach_timebase_info(out MachTimebaseInfo info) == 0 && info.Denom != 0 ? (double)info.Numer / info.Denom : 1.0;
+            }
+
+            return (ulong)(mach_absolute_time() * _machNsPerTick);
+        }
+
+        private void RecordInterval(double intervalMs)
+        {
+            int bucket = intervalMs switch
+            {
+                < 12 => 0,
+                < 25 => 1,
+                < 42 => 2,
+                < 58 => 3,
+                _ => 4,
+            };
+
+            _intervalBuckets[bucket]++;
+        }
+
+        /// <summary>
+        /// Records the present-call interval, and reports interval statistics every 30 s.
+        /// </summary>
+        private void RecordPresentCall()
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            if (_lastPresentCallTicks != 0)
+            {
+                double intervalMs = (now - _lastPresentCallTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+                if (intervalMs < 250)
+                {
+                    _averagePresentMs = _averagePresentMs == 0 ? intervalMs : _averagePresentMs * 0.9 + intervalMs * 0.1;
+
+                    if (!VulkanInitialization.DisplayTimingEnabled)
+                    {
+                        RecordInterval(intervalMs);
+                    }
+                }
+            }
+            else
+            {
+                _intervalReportTicks = now;
+            }
+
+            _lastPresentCallTicks = now;
+
+            if (now - _intervalReportTicks >= 30 * System.Diagnostics.Stopwatch.Frequency)
+            {
+                long total = 0;
+
+                foreach (long count in _intervalBuckets)
+                {
+                    total += count;
+                }
+
+                if (total != 0)
+                {
+                    Ryujinx.Common.Logging.Logger.Notice.Print(
+                        Ryujinx.Common.Logging.LogClass.Gpu,
+                        $"DIAGNOSTICS: frame intervals over 30 s ({(VulkanInitialization.DisplayTimingEnabled ? "display timestamps" : "present calls")}): " +
+                        $"<12ms={_intervalBuckets[0]}, ~16ms={_intervalBuckets[1]}, ~33ms={_intervalBuckets[2]}, ~50ms={_intervalBuckets[3]}, >58ms={_intervalBuckets[4]}" +
+                        (VulkanInitialization.DisplayTimingEnabled ? $"; paced={_pacedFrames}, late={_latePacedFrames}, not-paced={_unpacedFrames}, refresh={_refreshNs / 1e6:F2}ms." : "."));
+                }
+
+                Array.Clear(_intervalBuckets);
+                _pacedFrames = 0;
+                _latePacedFrames = 0;
+                _unpacedFrames = 0;
+                _intervalReportTicks = now;
+            }
+        }
+
+        private unsafe void InitializePacing()
+        {
+            _pacingInitialized = true;
+
+            _getRefreshCycleDuration = (delegate* unmanaged<Device, SwapchainKHR, RefreshCycleDurationGOOGLE*, Result>)(nint)_gd.Api.GetDeviceProcAddr(_device, "vkGetRefreshCycleDurationGOOGLE");
+            _getPastPresentationTiming = (delegate* unmanaged<Device, SwapchainKHR, uint*, PastPresentationTimingGOOGLE*, Result>)(nint)_gd.Api.GetDeviceProcAddr(_device, "vkGetPastPresentationTimingGOOGLE");
+
+            if (_getRefreshCycleDuration != null)
+            {
+                RefreshCycleDurationGOOGLE refresh;
+
+                if (_getRefreshCycleDuration(_device, _swapchain, &refresh) == Result.Success &&
+                    refresh.RefreshDuration >= 4_000_000 && refresh.RefreshDuration <= 50_000_000)
+                {
+                    _refreshNs = refresh.RefreshDuration;
+                }
+            }
+
+            Ryujinx.Common.Logging.Logger.Notice.Print(
+                Ryujinx.Common.Logging.LogClass.Gpu,
+                $"DIAGNOSTICS: frame pacing display refresh {_refreshNs / 1e6:F2} ms, past timing {(_getPastPresentationTiming != null ? "available" : "unavailable")}.");
+        }
+
+        /// <summary>
+        /// Reads the display times of recent frames, anchors the schedule to the latest, and records
+        /// the intervals between them.
+        /// </summary>
+        private unsafe void ReadPastTimings()
+        {
+            if (_getPastPresentationTiming == null)
+            {
+                return;
+            }
+
+            PastPresentationTimingGOOGLE* timings = stackalloc PastPresentationTimingGOOGLE[PastTimingCapacity];
+            uint count = PastTimingCapacity;
+            Result result = _getPastPresentationTiming(_device, _swapchain, &count, timings);
+
+            if (result != Result.Success && result != Result.Incomplete)
+            {
+                return;
+            }
+
+            for (int index = 0; index < count; index++)
+            {
+                PastPresentationTimingGOOGLE timing = timings[index];
+
+                if (timing.ActualPresentTime == 0)
+                {
+                    continue;
+                }
+
+                if (_lastActualNs != 0 && timing.PresentID == _lastActualId + 1 && timing.ActualPresentTime > _lastActualNs)
+                {
+                    RecordInterval((timing.ActualPresentTime - _lastActualNs) / 1e6);
+                }
+
+                if (timing.PresentID > _anchorPresentId || _anchorNs == 0)
+                {
+                    _anchorPresentId = timing.PresentID;
+                    _anchorNs = timing.ActualPresentTime;
+                }
+
+                _lastActualId = timing.PresentID;
+                _lastActualNs = timing.ActualPresentTime;
+            }
+        }
+
+        /// <summary>
+        /// Chooses the present time for a frame, or 0 to present as soon as it is ready.
+        /// </summary>
+        private ulong GetPacedPresentTime(uint presentId)
+        {
+            if (!_pacingInitialized)
+            {
+                InitializePacing();
+            }
+
+            ReadPastTimings();
+
+            double refreshMs = _refreshNs / 1e6;
+            int refreshes = _averagePresentMs > 0 ? (int)Math.Round(_averagePresentMs / refreshMs) : 0;
+
+            if (refreshes < 2 || refreshes > 4 || _anchorNs == 0 || presentId - _anchorPresentId > 8)
+            {
+                _unpacedFrames++;
+                return 0;
+            }
+
+            ulong interval = (ulong)refreshes * _refreshNs;
+            ulong target = _anchorNs + (presentId - _anchorPresentId) * interval - _refreshNs / 4;
+            ulong now = HostTimeNs();
+
+            if (target <= now)
+            {
+                _latePacedFrames++;
+                return 0;
+            }
+
+            if (target > now + interval)
+            {
+                target = now + interval;
+            }
+
+            _pacedFrames++;
+
+            return target;
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            lock (_gd.QueueLock)
+            {
+                if (metalFxPrepared)
+                {
+                    _metalFxScalingFilter.Encode();
+                }
+""",
+    """            RecordPresentCall();
+
+            PresentTimesInfoGOOGLE presentTimes;
+            PresentTimeGOOGLE presentTime;
+
+            if (VulkanInitialization.DisplayTimingEnabled)
+            {
+                presentTime = new PresentTimeGOOGLE
+                {
+                    PresentID = ++_pacingPresentId,
+                };
+
+                presentTime.DesiredPresentTime = GetPacedPresentTime(presentTime.PresentID);
+
+                presentTimes = new PresentTimesInfoGOOGLE
+                {
+                    SType = StructureType.PresentTimesInfoGoogle,
+                    SwapchainCount = 1,
+                    PTimes = &presentTime,
+                };
+
+                presentInfo.PNext = &presentTimes;
+            }
+
+            lock (_gd.QueueLock)
+            {
+                if (metalFxPrepared)
+                {
+                    _metalFxScalingFilter.Encode();
+                }
+"""
+)
+add_experimental_toggle(
+    "MELONX_FRAME_PACING",
+    "experimentalFramePacing",
+    "Frame Pacing",
+    "metronome",
+    "Experimental: gives each frame of a 30 fps game an even two refreshes on screen, instead of showing it the moment it is ready, which on a 60 Hz TV causes uneven 16/50 ms frames. Uses the display's real timestamps; late frames are shown at once. Can add up to one frame of input delay. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "presentInfo.PNext = &presentTimes;")
