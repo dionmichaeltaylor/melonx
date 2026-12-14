@@ -6295,3 +6295,96 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs", "MELONX_QUEUE_FULL_SPIN")
 assert_contains("src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs", "private void WaitForQueueSpace()")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalQueueFullSpin(false).projectedValue")
+
+# Patch 68: Full Pipeline Prebuild (MELONX_FULL_PIPELINE_PREBUILD, default off).
+# Each shader keeps a manifest of the pipeline variants (render states) the game used with it,
+# up to 128. While loading, only 4 per shader and 1,024 in total are pre-built, so Age of Calamity
+# left 588 of its 1,968 recorded variants unbuilt and BOTW 1,449 of 7,947. In AoC the shaders that
+# then skipped draws or stalled during play (756FC548, 53ED1EED, 2EA2CB04) had 18-33 recorded
+# variants each. With the toggle on, every recorded variant (up to 128 per shader, 16,384 total)
+# is built while loading, and the first frame waits up to 180 s instead of 30 s for them.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """        private const int LoadingRecordedPipelineWarmupsPerShader = 4;
+        private const int LoadingRecordedPipelineWarmupBudget = 1024;
+""",
+    """        private static int LoadingRecordedPipelineWarmupsPerShader => BackgroundCompilationScheduler.FullPipelinePrebuildEnabled ? 128 : 4;
+        private static int LoadingRecordedPipelineWarmupBudget => BackgroundCompilationScheduler.FullPipelinePrebuildEnabled ? 16384 : 1024;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """        public static bool ReadbackBarriersEnabled { get; private set; } = true;
+""",
+    """        public static bool ReadbackBarriersEnabled { get; private set; } = true;
+        public static bool FullPipelinePrebuildEnabled { get; private set; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            ReadbackBarriersEnabled = ExperimentalFlag("MELONX_READBACK_BARRIERS", true);
+""",
+    """            ReadbackBarriersEnabled = ExperimentalFlag("MELONX_READBACK_BARRIERS", true);
+            FullPipelinePrebuildEnabled = ExperimentalFlag("MELONX_FULL_PIPELINE_PREBUILD", false);
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: full pipeline prebuild={FullPipelinePrebuildEnabled}{(FullPipelinePrebuildEnabled ? " (all recorded variants, up to 128 per shader and 16384 total; first frame waits up to 180 s)" : "")}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            long start = Stopwatch.GetTimestamp();
+            bool drained = false;
+
+            while (Stopwatch.GetElapsedTime(start).TotalMilliseconds < timeoutMs)
+            {
+                int remaining = Math.Max(1, timeoutMs - (int)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+""",
+    """            long start = Stopwatch.GetTimestamp();
+            bool drained = false;
+
+            if (FullPipelinePrebuildEnabled)
+            {
+                timeoutMs = Math.Max(timeoutMs, 180_000);
+            }
+
+            long nextProgress = 5_000;
+
+            while (Stopwatch.GetElapsedTime(start).TotalMilliseconds < timeoutMs)
+            {
+                int remaining = Math.Max(1, timeoutMs - (int)Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+
+                if (FullPipelinePrebuildEnabled)
+                {
+                    // Wake every few seconds to report progress while every recorded variant is built.
+                    remaining = Math.Min(remaining, 5_000);
+
+                    long elapsedMs = (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+
+                    if (elapsedMs >= nextProgress)
+                    {
+                        nextProgress = elapsedMs + 5_000;
+                        Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: full pipeline prebuild {elapsedMs / 1000.0:F0} s in; {scheduler._pipelineQueue.PendingCount} pipeline and {scheduler._shaderQueue.PendingCount} shader jobs pending.");
+                    }
+                }
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_QUEUE_FULL_SPIN", (nativeSettingsManager.experimentalQueueFullSpin(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_QUEUE_FULL_SPIN", (nativeSettingsManager.experimentalQueueFullSpin(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_FULL_PIPELINE_PREBUILD", (nativeSettingsManager.experimentalFullPipelinePrebuild(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Full Pipeline Prebuild", icon: "hammer",
+                                isOn: nativeSettingsManager.experimentalFullPipelinePrebuild(false).projectedValue,
+                                info: "Experimental: while the game loads, builds every graphics pipeline variant recorded in earlier sessions (up to 128 per shader) instead of only 4 per shader, so fewer have to be built mid-game. Loading takes longer, up to 3 minutes the first time. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "MELONX_FULL_PIPELINE_PREBUILD")
+assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "FullPipelinePrebuildEnabled ? 128 : 4;")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalFullPipelinePrebuild(false).projectedValue")
