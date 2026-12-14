@@ -5933,3 +5933,84 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.Vulkan/CompileThreadQos.cs", "MELONX_COMPILE_QOS")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "CompileThreadQos.ApplyForJob(item.Demanded || demandOnly, _loadingPhase);")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalCompileQos(false).projectedValue")
+
+# Patch 64: Larger GC Nursery (DOTNET_GCgen0size=64 MiB at app start, default off).
+# The .NET GC sizes its youngest generation from the CPU's last-level cache size, which it may not
+# read on Apple chips, giving a small gen0 budget and frequent short collections that pause every
+# managed thread, including the GPU, render and guest threads. With the toggle on, gen0 gets a
+# 64 MiB budget. Read at app start. Guest CPU Profiling now also reports GC counts and pause time,
+# so the effect can be measured either way.
+replace_once(
+    "src/MeloNX/MeloNX/UI/MeloNXApp.swift",
+    """    for env in environment { env.set() }
+""",
+    """    let largeGcNursery: Bool = NativeSettingsManager.shared.setting(forKey: "experimentalLargeGcNursery", default: false).value
+    if largeGcNursery {
+        // Hexadecimal, as the runtime reads it: 64 MiB.
+        environment.append(.init(string: "DOTNET_GCgen0size", value: "4000000"))
+    }
+
+    for env in environment { env.set() }
+"""
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs",
+    """            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: guest CPU profiling flags guest-cpu-profile={Enabled}, thread-sampling={_threadSampling}.");
+""",
+    """            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: guest CPU profiling flags guest-cpu-profile={Enabled}, thread-sampling={_threadSampling}.");
+            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: .NET GC app-start gen0size={Environment.GetEnvironmentVariable("DOTNET_GCgen0size") ?? "default"}, server={System.Runtime.GCSettings.IsServerGC}, latency={System.Runtime.GCSettings.LatencyMode}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs",
+    """        private static Dictionary<uint, long> _lastThreadMicros = new();
+""",
+    """        private static Dictionary<uint, long> _lastThreadMicros = new();
+        private static int _lastGen0;
+        private static int _lastGen1;
+        private static int _lastGen2;
+        private static double _lastGcPauseMs;
+"""
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs",
+    """                if (_threadSampling)
+                {
+                    SampleThreads(seconds, sb);
+                }
+
+                sb.Append('.');
+""",
+    """                if (_threadSampling)
+                {
+                    SampleThreads(seconds, sb);
+                }
+
+                int gen0 = GC.CollectionCount(0);
+                int gen1 = GC.CollectionCount(1);
+                int gen2 = GC.CollectionCount(2);
+                double gcPauseMs = GC.GetTotalPauseDuration().TotalMilliseconds;
+
+                sb.Append($"; GC/s gen0={(gen0 - _lastGen0) / seconds:F1}, gen1={(gen1 - _lastGen1) / seconds:F1}, gen2={(gen2 - _lastGen2) / seconds:F1}, gc-pause-ms/s={(gcPauseMs - _lastGcPauseMs) / seconds:F1}, managed-heap-MiB={GC.GetTotalMemory(false) / 1048576.0:F0}");
+
+                _lastGen0 = gen0;
+                _lastGen1 = gen1;
+                _lastGen2 = gen2;
+                _lastGcPauseMs = gcPauseMs;
+
+                sb.Append('.');
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Larger GC Nursery", icon: "arrow.up.bin",
+                                isOn: nativeSettingsManager.experimentalLargeGcNursery(false).projectedValue,
+                                info: "Experimental: gives the .NET garbage collector's youngest generation 64 MB, so it collects less often. Each collection briefly pauses every emulator thread. Uses a little more memory. Takes effect after fully closing and reopening MeloNX.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "DOTNET_GCgen0size")
+assert_contains("src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs", "gc-pause-ms/s=")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalLargeGcNursery(false).projectedValue")
