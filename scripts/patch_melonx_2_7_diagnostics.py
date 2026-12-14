@@ -6745,3 +6745,92 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "private unsafe bool TryGetVariantRenderPass(PipelineUid key, out RenderPass renderPass)")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "MELONX_PREBUILD_ALL_TARGETS")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalPrebuildAllTargets(false).projectedValue")
+
+# Patch 71: Sticky Cache Shards (MELONX_STICKY_CACHE_SHARDS, default off).
+# Each shader maps to one worker cache shard. When that shard is busy, the pipeline goes to
+# another shard (or uncached), which a later launch never looks in for that shader: AoC build 135
+# logged 1,409-1,649 fallbacks and 177 uncached builds per session. With the toggle on, loading
+# compiles and speculative (non-demand) compiles wait up to 250 ms for their own shard before
+# falling back. Demand compiles during play never wait.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """        private long _fullShardUncachedCount;
+""",
+    """        private long _fullShardUncachedCount;
+        private const int StickyShardWaitMs = 250;
+        private readonly bool _stickyShards;
+        private long _stickyShardHits;
+        private long _stickyShardTimeouts;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            _workerStates = new CacheState[workerCount];
+            _workerLocks = new object[workerCount];
+""",
+    """            _workerStates = new CacheState[workerCount];
+            _workerLocks = new object[workerCount];
+            _stickyShards = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_STICKY_CACHE_SHARDS", false);
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: sticky cache shards={_stickyShards}{(_stickyShards ? $" (loading and speculative compiles wait up to {StickyShardWaitMs} ms for their own shard)" : "")}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            // A busy preferred shard is not a reason to block a compiler. Rotate the
+""",
+    """            // Sticky shards: work that nobody is waiting on during play, and all work while the game
+            // loads, waits briefly for its own shard so the pipeline lands where the next launch looks.
+            if (_stickyShards && (BackgroundCompilationScheduler.LoadingPhase || !BackgroundCompilationScheduler.IsDemandCompileThread))
+            {
+                if (Monitor.TryEnter(preferredLock, StickyShardWaitMs))
+                {
+                    try
+                    {
+                        action(_workerStates[preferredIndex].Cache);
+                        NotifyWorkerPipelineCreated(preferredIndex);
+
+                        long stickyHits = Interlocked.Increment(ref _stickyShardHits);
+                        if ((stickyHits & 255) == 1)
+                        {
+                            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: sticky cache shard waits={stickyHits}, timeouts={Interlocked.Read(ref _stickyShardTimeouts)}.");
+                        }
+
+                        return;
+                    }
+                    finally
+                    {
+                        Monitor.Exit(preferredLock);
+                    }
+                }
+
+                Interlocked.Increment(ref _stickyShardTimeouts);
+            }
+
+            // A busy preferred shard is not a reason to block a compiler. Rotate the
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """all-shards-busy-uncached={Interlocked.Read(ref _uncachedWorkerCacheFallbackCount)}.");""",
+    """all-shards-busy-uncached={Interlocked.Read(ref _uncachedWorkerCacheFallbackCount)}, sticky-waits={Interlocked.Read(ref _stickyShardHits)}, sticky-timeouts={Interlocked.Read(ref _stickyShardTimeouts)}.");"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_PREBUILD_ALL_TARGETS", (nativeSettingsManager.experimentalPrebuildAllTargets(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_PREBUILD_ALL_TARGETS", (nativeSettingsManager.experimentalPrebuildAllTargets(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_STICKY_CACHE_SHARDS", (nativeSettingsManager.experimentalStickyCacheShards(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Sticky Cache Shards", icon: "pin",
+                                isOn: nativeSettingsManager.experimentalStickyCacheShards(false).projectedValue,
+                                info: "Experimental: while a game loads, and for background compiles during play, waits up to 250 ms for a shader's own pipeline cache file instead of using another one, so the pipeline is found there on the next launch. Compiles the game is waiting on never wait. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "Monitor.TryEnter(preferredLock, StickyShardWaitMs)")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalStickyCacheShards(false).projectedValue")
