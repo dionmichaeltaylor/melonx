@@ -6201,3 +6201,97 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs", "MELONX_RENDER_SPIN_WAIT")
 assert_contains("src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs", "private void SpinForWork()")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalRenderSpinWait(false).projectedValue")
+
+# Patch 67: GPU Queue Back-pressure Spin (MELONX_QUEUE_FULL_SPIN, default off).
+# When the render thread falls behind (a frame stall, a pipeline wait on the render thread), the
+# GPU thread fills the 10,000-command queue and then sleeps in 1 ms steps, which on iOS often
+# oversleep, until space frees. Every full-queue episode is now counted, with the time spent
+# waiting. With the toggle on, the GPU thread spins and yields for up to 2 ms instead, then falls
+# back to the 1 ms sleeps, so it resumes as soon as the render thread frees space.
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs",
+    """            while (_producerPtr == (Volatile.Read(ref _consumerPtr) + QueueCount - 1) % QueueCount)
+            {
+                // If incrementing the producer pointer would overflow, we need to wait.
+                // _consumerPtr can only move forward, so there's no race to worry about here.
+
+                Thread.Sleep(1);
+            }
+""",
+    """            if (_producerPtr == (Volatile.Read(ref _consumerPtr) + QueueCount - 1) % QueueCount)
+            {
+                // If incrementing the producer pointer would overflow, we need to wait.
+                // _consumerPtr can only move forward, so there's no race to worry about here.
+
+                WaitForQueueSpace();
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs",
+    """        private long _renderSpins;
+        private long _renderSpinHits;
+""",
+    """        private long _renderSpins;
+        private long _renderSpinHits;
+
+        private readonly bool _queueFullSpin = Environment.GetEnvironmentVariable("MELONX_QUEUE_FULL_SPIN") == "1";
+        private readonly long _queueFullSpinTicks = Stopwatch.Frequency / 500; // 2ms
+        private long _queueFullCount;
+        private long _queueFullTicks;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs",
+    """        internal SpanRef<T> CopySpan<T>(ReadOnlySpan<T> data) where T : unmanaged
+""",
+    """        private void WaitForQueueSpace()
+        {
+            long start = Stopwatch.GetTimestamp();
+            SpinWait spinWait = new();
+
+            while (_producerPtr == (Volatile.Read(ref _consumerPtr) + QueueCount - 1) % QueueCount)
+            {
+                if (_queueFullSpin && Stopwatch.GetTimestamp() - start < _queueFullSpinTicks)
+                {
+                    spinWait.SpinOnce(sleep1Threshold: -1);
+                }
+                else
+                {
+                    Thread.Sleep(1);
+                }
+            }
+
+            long count = ++_queueFullCount;
+            _queueFullTicks += Stopwatch.GetTimestamp() - start;
+
+            if ((count & 255) == 1)
+            {
+                Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: GPU command queue full {count} times, {_queueFullTicks * 1000.0 / Stopwatch.Frequency:F0} ms waiting in total (back-pressure spin={_queueFullSpin}).");
+            }
+        }
+
+        internal SpanRef<T> CopySpan<T>(ReadOnlySpan<T> data) where T : unmanaged
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_RENDER_SPIN_WAIT", (nativeSettingsManager.experimentalRenderSpinWait(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_RENDER_SPIN_WAIT", (nativeSettingsManager.experimentalRenderSpinWait(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_QUEUE_FULL_SPIN", (nativeSettingsManager.experimentalQueueFullSpin(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("GPU Queue Back-pressure Spin", icon: "arrow.left.arrow.right",
+                                isOn: nativeSettingsManager.experimentalQueueFullSpin(false).projectedValue,
+                                info: "Experimental: when the render thread falls behind and the GPU command queue fills up, the GPU thread waits for space for up to 2 ms without sleeping, instead of in 1 ms sleeps, so it resumes as soon as there is room. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs", "MELONX_QUEUE_FULL_SPIN")
+assert_contains("src/Ryujinx.Graphics.GAL/Multithreading/ThreadedRenderer.cs", "private void WaitForQueueSpace()")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalQueueFullSpin(false).projectedValue")
