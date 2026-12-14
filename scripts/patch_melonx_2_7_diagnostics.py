@@ -6500,3 +6500,248 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "_pipelineQueue.AddLoadingWorkers(2);")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "TryTake(demandOnly, burstOnly, loadingOnly)")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalLoadingCompileLanes(false).projectedValue")
+
+# Patch 70: Prebuild All Render Targets (MELONX_PREBUILD_ALL_TARGETS, default off).
+# Loading-time warm-up builds recorded variants against the shader's own baseline render pass, so
+# variants recorded with other attachments are skipped: 326 in Age of Calamity (build 135), 2,189 in
+# BOTW. The shaders still skipping draws in AoC had most of their variants in this group (756FC548:
+# 10 of 18). A recorded variant stores its attachment formats (packed, colors then depth), its
+# color slot count and its sample count. When the colors fill slots 0..n-1 with no gaps, that fully
+# describes a compatible render pass, so with the toggle on one is built (once per layout per shader)
+# and the variant is pre-built with it. Layouts with gaps between color slots stay skipped.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """        public static bool FullPipelinePrebuildEnabled { get; private set; }
+""",
+    """        public static bool FullPipelinePrebuildEnabled { get; private set; }
+        public static bool PrebuildAllTargetsEnabled { get; private set; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            FullPipelinePrebuildEnabled = ExperimentalFlag("MELONX_FULL_PIPELINE_PREBUILD", false);
+""",
+    """            FullPipelinePrebuildEnabled = ExperimentalFlag("MELONX_FULL_PIPELINE_PREBUILD", false);
+            PrebuildAllTargetsEnabled = ExperimentalFlag("MELONX_PREBUILD_ALL_TARGETS", false);
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: prebuild all render targets={PrebuildAllTargetsEnabled}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """            int skippedIncompatible = 0;
+""",
+    """            int skippedIncompatible = 0;
+            int rebuiltTargets = 0;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """                if (!IsPipelineRenderPassCompatible(key, baseline))
+                {
+                    skippedIncompatible++;
+                    continue;
+                }
+""",
+    """                RenderPass variantRenderPass = renderPass;
+
+                if (!IsPipelineRenderPassCompatible(key, baseline))
+                {
+                    if (!BackgroundCompilationScheduler.PrebuildAllTargetsEnabled || !TryGetVariantRenderPass(key, out variantRenderPass))
+                    {
+                        skippedIncompatible++;
+                        continue;
+                    }
+
+                    rebuiltTargets++;
+                }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """                if (QueueCapturedPipeline(state.Clone(), renderPass, key))
+""",
+    """                if (QueueCapturedPipeline(state.Clone(), variantRenderPass, key))
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """loading={loadingWarmup}, global-budget-remaining={Math.Max(0, Interlocked.CompareExchange(ref warmupBudget, 0, 0))}.");""",
+    """loading={loadingWarmup}, global-budget-remaining={Math.Max(0, Interlocked.CompareExchange(ref warmupBudget, 0, 0))}{(rebuiltTargets != 0 ? $", other-render-target={rebuiltTargets}" : "")}.");"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """        private bool QueueCapturedPipeline(PipelineState state, RenderPass renderPass, PipelineUid key)
+""",
+    """        private readonly object _variantRenderPassLock = new();
+        private Dictionary<string, DisposableRenderPass> _variantRenderPasses;
+
+        /// <summary>
+        /// Gets a render pass compatible with a recorded variant whose attachments differ from the
+        /// baseline. Only layouts whose color attachments fill slots 0..n-1 are fully described by
+        /// the recorded state; others return false.
+        /// </summary>
+        private unsafe bool TryGetVariantRenderPass(PipelineUid key, out RenderPass renderPass)
+        {
+            renderPass = default;
+
+            int colorSlots = (int)((key.Id6 >> 8) & 0xFF);
+            bool hasDepth = (key.Id6 >> 63) != 0;
+            uint samples = Math.Max(1u, (uint)((key.Id7 >> 32) & 0xFFFFFFFF));
+
+            ReadOnlySpan<Silk.NET.Vulkan.Format> formats = key.AttachmentFormats.AsSpan();
+            int attachmentCount = 0;
+
+            while (attachmentCount < formats.Length && formats[attachmentCount] != Silk.NET.Vulkan.Format.Undefined)
+            {
+                attachmentCount++;
+            }
+
+            for (int index = attachmentCount; index < formats.Length; index++)
+            {
+                if (formats[index] != Silk.NET.Vulkan.Format.Undefined)
+                {
+                    return false;
+                }
+            }
+
+            int colorCount = attachmentCount - (hasDepth ? 1 : 0);
+
+            if (colorCount < 0 || colorCount != colorSlots || colorCount > Constants.MaxRenderTargets)
+            {
+                return false;
+            }
+
+            string signature = $"{samples}:{hasDepth}:{string.Join(',', formats[..attachmentCount].ToArray())}";
+
+            lock (_variantRenderPassLock)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+
+                _variantRenderPasses ??= new();
+
+                if (_variantRenderPasses.TryGetValue(signature, out DisposableRenderPass existing))
+                {
+                    renderPass = existing.Value;
+                    return true;
+                }
+
+                const int MaxAttachments = Constants.MaxRenderTargets + 1;
+
+                AttachmentDescription* attachments = stackalloc AttachmentDescription[MaxAttachments];
+                AttachmentReference* references = stackalloc AttachmentReference[MaxAttachments];
+                SampleCountFlags sampleCount = TextureStorage.ConvertToSampleCountFlags(_gd.Capabilities.SupportedSampleCounts, samples);
+
+                for (int index = 0; index < attachmentCount; index++)
+                {
+                    attachments[index] = new AttachmentDescription(
+                        0,
+                        formats[index],
+                        sampleCount,
+                        AttachmentLoadOp.Load,
+                        AttachmentStoreOp.Store,
+                        AttachmentLoadOp.Load,
+                        AttachmentStoreOp.Store,
+                        ImageLayout.General,
+                        ImageLayout.General);
+                }
+
+                SubpassDescription subpass = new()
+                {
+                    PipelineBindPoint = PipelineBindPoint.Graphics,
+                };
+
+                if (colorCount != 0)
+                {
+                    for (int index = 0; index < colorCount; index++)
+                    {
+                        references[index] = new AttachmentReference((uint)index, ImageLayout.General);
+                    }
+
+                    subpass.ColorAttachmentCount = (uint)colorCount;
+                    subpass.PColorAttachments = references;
+                }
+
+                if (hasDepth)
+                {
+                    references[MaxAttachments - 1] = new AttachmentReference((uint)(attachmentCount - 1), ImageLayout.General);
+                    subpass.PDepthStencilAttachment = &references[MaxAttachments - 1];
+                }
+
+                SubpassDependency dependency = PipelineConverter.CreateSubpassDependency(_gd);
+
+                RenderPassCreateInfo createInfo = new()
+                {
+                    SType = StructureType.RenderPassCreateInfo,
+                    PAttachments = attachmentCount != 0 ? attachments : null,
+                    AttachmentCount = (uint)attachmentCount,
+                    PSubpasses = &subpass,
+                    SubpassCount = 1,
+                    PDependencies = &dependency,
+                    DependencyCount = 1,
+                };
+
+                if (_gd.Api.CreateRenderPass(_device, in createInfo, null, out RenderPass created) != Result.Success)
+                {
+                    return false;
+                }
+
+                _variantRenderPasses[signature] = new DisposableRenderPass(_gd.Api, _device, created);
+                renderPass = created;
+
+                return true;
+            }
+        }
+
+        private bool QueueCapturedPipeline(PipelineState state, RenderPass renderPass, PipelineUid key)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """                if (_dummyRenderPass.Value.Handle != 0)
+                {
+                    _dummyRenderPass.Dispose();
+                }
+""",
+    """                if (_dummyRenderPass.Value.Handle != 0)
+                {
+                    _dummyRenderPass.Dispose();
+                }
+
+                lock (_variantRenderPassLock)
+                {
+                    if (_variantRenderPasses != null)
+                    {
+                        foreach (DisposableRenderPass variantRenderPass in _variantRenderPasses.Values)
+                        {
+                            variantRenderPass.Dispose();
+                        }
+
+                        _variantRenderPasses = null;
+                    }
+                }
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_LOADING_COMPILE_LANES", (nativeSettingsManager.experimentalLoadingCompileLanes(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_LOADING_COMPILE_LANES", (nativeSettingsManager.experimentalLoadingCompileLanes(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_PREBUILD_ALL_TARGETS", (nativeSettingsManager.experimentalPrebuildAllTargets(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Prebuild All Render Targets", icon: "square.on.square",
+                                isOn: nativeSettingsManager.experimentalPrebuildAllTargets(false).projectedValue,
+                                info: "Experimental: also pre-builds recorded pipeline variants that draw to a different set of render targets than the shader's default, which are otherwise left to be built mid-game. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "private unsafe bool TryGetVariantRenderPass(PipelineUid key, out RenderPass renderPass)")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "MELONX_PREBUILD_ALL_TARGETS")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalPrebuildAllTargets(false).projectedValue")
