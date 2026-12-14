@@ -8132,3 +8132,129 @@ add_experimental_toggle(
     "Experimental: keeps up to 1.5 GB of textures the game is not using right now (instead of 768 MB), so returning to an area or turning the camera re-creates and re-uploads fewer of them, and fewer GPU results have to be read back first. Uses more memory; best with Host Memory Budget Tracking on. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/Image/AutoDeleteCache.cs", "while (_textures.Count > _maxEntries ||")
+
+# Patch 79: Staged Texture Uploads (MELONX_STAGED_TEXTURE_UPLOADS, default off).
+# Every texture upload creates a new Vulkan buffer (a new Metal buffer allocation), copies the data
+# into it and destroys it after the copy; streaming areas in AoC upload thousands of textures. Buffer
+# uploads already go through a 16 MiB staging ring and wait for the GPU when it is full. With the
+# toggle on, the ring is 64 MiB and texture uploads of up to 16 MiB are placed in it too, falling
+# back to the old path when it has no room (or for packed depth-stencil and 3- or 12-byte formats).
+# Staged and fallback uploads are logged.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/StagingBuffer.cs",
+    """        private const int BufferSize = 16 * 1024 * 1024;
+""",
+    """        // Staged texture uploads (experimental) use a larger ring. Must be a power of two.
+        private readonly int BufferSize = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_STAGED_TEXTURE_UPLOADS", false) ? 64 * 1024 * 1024 : 16 * 1024 * 1024;
+
+        public const int TextureUploadAlignment = 256;
+        public bool TextureUploads => BufferSize > 16 * 1024 * 1024;
+        public int MaxTextureUpload => BufferSize / 4;
+        private long _stagedTextureUploads;
+        private long _fallbackTextureUploads;
+
+        public void CountTextureUpload(bool staged)
+        {
+            long count = staged ? ++_stagedTextureUploads : ++_fallbackTextureUploads;
+
+            if ((count & 4095) == 1)
+            {
+                Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: staged texture uploads={_stagedTextureUploads}, fallback (ring full or unsuitable)={_fallbackTextureUploads}.");
+            }
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/StagingBuffer.cs",
+    """            _resourceAlignment = (int)gd.Capabilities.MinResourceAlignment;
+""",
+    """            _resourceAlignment = (int)gd.Capabilities.MinResourceAlignment;
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: staged texture uploads={TextureUploads}; staging ring {BufferSize / (1024 * 1024)} MiB.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureView.cs",
+    """        private void SetData(ReadOnlySpan<byte> data, int layer, int level, int layers, int levels, bool singleSlice, Rectangle<int>? region = null)
+        {
+            int bufferDataLength = GetBufferDataLength(data.Length);
+
+""",
+    """        private void SetData(ReadOnlySpan<byte> data, int layer, int level, int layers, int levels, bool singleSlice, Rectangle<int>? region = null)
+        {
+            int bufferDataLength = GetBufferDataLength(data.Length);
+
+            if (!region.HasValue && TrySetDataStaged(data, bufferDataLength, layer, level, layers, levels, singleSlice))
+            {
+                return;
+            }
+
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureView.cs",
+    """        private int GetBufferDataLength(int length)
+""",
+    """        /// <summary>
+        /// Staged texture uploads (experimental): copies the data through the staging ring instead
+        /// of a buffer created for this upload.
+        /// </summary>
+        private bool TrySetDataStaged(ReadOnlySpan<byte> data, int bufferDataLength, int layer, int level, int layers, int levels, bool singleSlice)
+        {
+            StagingBuffer staging = _gd.BufferManager.StagingBuffer;
+
+            if (!staging.TextureUploads)
+            {
+                return false;
+            }
+
+            if (NeedsD24S8Conversion() || bufferDataLength > staging.MaxTextureUpload ||
+                !System.Numerics.BitOperations.IsPow2(Info.BytesPerPixel))
+            {
+                staging.CountTextureUpload(false);
+                return false;
+            }
+
+            Auto<DisposableImage> imageAuto = GetImage();
+
+            bool loadInline = Storage.HasCommandBufferDependency(_gd.PipelineInternal.CurrentCommandBuffer);
+
+            CommandBufferScoped cbs = loadInline ? _gd.PipelineInternal.CurrentCommandBuffer : _gd.PipelineInternal.GetPreloadCommandBuffer();
+
+            StagingBufferReserved? reserved = staging.TryReserveData(cbs, bufferDataLength, StagingBuffer.TextureUploadAlignment);
+
+            if (!reserved.HasValue)
+            {
+                staging.CountTextureUpload(false);
+                return false;
+            }
+
+            if (loadInline)
+            {
+                _gd.PipelineInternal.EndRenderPass();
+            }
+
+            int offset = reserved.Value.Offset;
+
+            CopyDataToBuffer(reserved.Value.Buffer.GetDataStorage(offset, bufferDataLength), data);
+
+            VkBuffer buffer = reserved.Value.Buffer.GetBuffer(cbs.CommandBuffer).Get(cbs).Value;
+            Image image = imageAuto.Get(cbs).Value;
+
+            CopyFromOrToBuffer(cbs.CommandBuffer, buffer, image, offset + bufferDataLength, false, layer, level, layers, levels, singleSlice, offset);
+
+            staging.CountTextureUpload(true);
+
+            return true;
+        }
+
+        private int GetBufferDataLength(int length)
+"""
+)
+add_experimental_toggle(
+    "MELONX_STAGED_TEXTURE_UPLOADS",
+    "experimentalStagedTextureUploads",
+    "Staged Texture Uploads",
+    "tray.and.arrow.up",
+    "Experimental: sends texture uploads through a shared 64 MB upload area instead of creating and destroying a GPU buffer for each one, and gives buffer uploads more room before they wait for the GPU. Aimed at stutter when new areas and assets stream in. Uses 48 MB more memory. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/TextureView.cs", "private bool TrySetDataStaged(")
