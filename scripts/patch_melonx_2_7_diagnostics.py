@@ -5206,3 +5206,456 @@ replace_once(
 assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "MVK_CONFIG_USE_MTLHEAP")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "use-mtlheap=")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalMetalHeaps(false).projectedValue")
+
+# Patch 61: JIT Warm Start (MELONX_JIT_WARM_START, default off).
+# Guest code is translated the first time the game reaches it, so arriving somewhere new costs
+# translation on the guest thread (BOTW build 132: 126-144 ms/s of compiles on a warp arrival,
+# one 87 ms compile). With the toggle on, each translated function's address, length and code
+# hash are recorded per title. On the next launch a background thread translates them before
+# the game gets there, skipping any whose guest code is not mapped or no longer hashes the same.
+(ROOT / "src/Ryujinx.Cpu/LightningJit/JitWarmStart.cs").write_text("""using Ryujinx.Common;
+using Ryujinx.Common.Configuration;
+using Ryujinx.Common.Logging;
+using Ryujinx.Cpu.LightningJit.State;
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+namespace Ryujinx.Cpu.LightningJit
+{
+    /// <summary>
+    /// Experimental: records which guest functions were translated and, on the next launch of
+    /// the same title, translates them on a background thread before the game reaches them.
+    /// Controlled by MELONX_JIT_WARM_START (default off).
+    /// </summary>
+    static class JitWarmStart
+    {
+        private const int Magic = 0x4D4A5753;
+        private const int Version = 1;
+        private const int MaxEntries = 150_000;
+        private const int SaveIntervalMs = 60_000;
+        private const int RetryDelayMs = 20_000;
+
+        private readonly struct Entry(ulong address, uint length, Hash128 hash, byte mode)
+        {
+            public readonly ulong Address = address;
+            public readonly uint Length = length;
+            public readonly Hash128 Hash = hash;
+            public readonly byte Mode = mode;
+        }
+
+        private static int _started;
+        private static int _generation;
+        private static bool _enabled;
+        private static Translator _owner;
+        private static string _path;
+        private static Timer _saveTimer;
+
+        private static readonly object _saveLock = new();
+        private static readonly object _warmLock = new();
+        private static readonly ConcurrentQueue<Entry> _recorded = new();
+        private static List<Entry> _entries = new();
+        private static HashSet<ulong> _known = new();
+
+        public static void Configure()
+        {
+            _enabled = Environment.GetEnvironmentVariable("MELONX_JIT_WARM_START") == "1";
+
+            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: JIT warm start={_enabled}.");
+        }
+
+        /// <summary>
+        /// Called when a guest thread starts running. The first call for a title loads its
+        /// profile and starts the background translation.
+        /// </summary>
+        public static void OnExecute(Translator translator)
+        {
+            if (!_enabled || Interlocked.Exchange(ref _started, 1) != 0)
+            {
+                return;
+            }
+
+            if (!translator.SupportsWarmStart)
+            {
+                Logger.Notice.Print(LogClass.Cpu, "DIAGNOSTICS: JIT warm start inactive; it needs the dual-mapped JIT.");
+                return;
+            }
+
+            string titleId = Ryujinx.Common.TitleIDs.CurrentApplication.Value.OrDefault();
+
+            if (string.IsNullOrEmpty(titleId) || titleId.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || string.IsNullOrEmpty(AppDataManager.BaseDirPath))
+            {
+                Logger.Notice.Print(LogClass.Cpu, "DIAGNOSTICS: JIT warm start inactive; no title id.");
+                return;
+            }
+
+            _owner = translator;
+            _path = Path.Combine(AppDataManager.BaseDirPath, "cache", "jit", $"{titleId.ToUpperInvariant()}.warmstart");
+
+            List<Entry> loaded = Load(_path);
+
+            lock (_saveLock)
+            {
+                _entries = loaded;
+                _known = new HashSet<ulong>(loaded.Count);
+
+                foreach (Entry entry in loaded)
+                {
+                    _known.Add(entry.Address);
+                }
+            }
+
+            _saveTimer = new Timer(_ => Save(), null, SaveIntervalMs, SaveIntervalMs);
+
+            int generation = Volatile.Read(ref _generation);
+
+            Thread thread = new(() => WarmLoop(translator, loaded, generation))
+            {
+                IsBackground = true,
+                Name = "Cpu.JitWarmStart",
+                Priority = ThreadPriority.BelowNormal,
+            };
+
+            thread.Start();
+        }
+
+        /// <summary>
+        /// Records a function the game itself needed translated.
+        /// </summary>
+        public static void Record(Translator translator, ulong address, int guestLength, ExecutionMode mode)
+        {
+            if (!_enabled || !ReferenceEquals(translator, _owner) || guestLength <= 0)
+            {
+                return;
+            }
+
+            try
+            {
+                Hash128 hash = Hash128.ComputeHash(translator.Memory.GetSpan(address, guestLength));
+
+                _recorded.Enqueue(new Entry(address, (uint)guestLength, hash, (byte)mode));
+            }
+            catch (Exception)
+            {
+                // The code was just translated from this range; if it cannot be read back, skip it.
+            }
+        }
+
+        public static void OnDispose(Translator translator)
+        {
+            if (_enabled && ReferenceEquals(translator, _owner))
+            {
+                // Wait for an in-flight background translation before the translator frees its tables.
+                lock (_warmLock)
+                {
+                    Interlocked.Increment(ref _generation);
+                }
+
+                _saveTimer?.Dispose();
+                _saveTimer = null;
+                Save();
+
+                // Let the next game launched in this app session start its own warm start.
+                lock (_saveLock)
+                {
+                    _entries = new();
+                    _known = new();
+                    _path = null;
+                    _recorded.Clear();
+                }
+
+                _owner = null;
+                Volatile.Write(ref _started, 0);
+            }
+        }
+
+        private static void WarmLoop(Translator translator, List<Entry> entries, int generation)
+        {
+            long start = Stopwatch.GetTimestamp();
+            int translated = 0, alreadyTranslated = 0, changed = 0, failed = 0;
+            List<Entry> unmapped = new();
+
+            foreach (Entry entry in entries)
+            {
+                WarmOne(translator, generation, entry, ref translated, ref alreadyTranslated, ref changed, ref failed, unmapped);
+            }
+
+            int firstPassUnmapped = unmapped.Count;
+
+            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: JIT warm start translated {translated} of {entries.Count} recorded functions in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms (already translated {alreadyTranslated}, not mapped yet {firstPassUnmapped}, code changed {changed}, failed {failed}).");
+
+            if (firstPassUnmapped == 0)
+            {
+                return;
+            }
+
+            // Code loaded after the main executable (for example plug-in modules) may not be mapped yet.
+            Thread.Sleep(RetryDelayMs);
+
+            if (generation != Volatile.Read(ref _generation))
+            {
+                return;
+            }
+
+            List<Entry> retry = unmapped;
+            unmapped = new();
+            translated = 0;
+
+            foreach (Entry entry in retry)
+            {
+                WarmOne(translator, generation, entry, ref translated, ref alreadyTranslated, ref changed, ref failed, unmapped);
+            }
+
+            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: JIT warm start retry translated {translated} of {retry.Count} functions that were not mapped at launch (still not mapped {unmapped.Count}).");
+        }
+
+        private static void WarmOne(Translator translator, int generation, Entry entry, ref int translated, ref int alreadyTranslated, ref int changed, ref int failed, List<Entry> unmapped)
+        {
+            lock (_warmLock)
+            {
+                if (generation != Volatile.Read(ref _generation))
+                {
+                    return;
+                }
+
+                WarmOneLocked(translator, entry, ref translated, ref alreadyTranslated, ref changed, ref failed, unmapped);
+            }
+        }
+
+        private static void WarmOneLocked(Translator translator, Entry entry, ref int translated, ref int alreadyTranslated, ref int changed, ref int failed, List<Entry> unmapped)
+        {
+            try
+            {
+                if (!translator.Memory.IsMapped(entry.Address) || !translator.Memory.IsMapped(entry.Address + entry.Length - 1))
+                {
+                    unmapped.Add(entry);
+                    return;
+                }
+
+                if (Hash128.ComputeHash(translator.Memory.GetSpan(entry.Address, (int)entry.Length)) != entry.Hash)
+                {
+                    changed++;
+                    return;
+                }
+
+                if (translator.WarmTranslate(entry.Address, (ExecutionMode)entry.Mode))
+                {
+                    translated++;
+                }
+                else
+                {
+                    alreadyTranslated++;
+                }
+            }
+            catch (Exception)
+            {
+                failed++;
+            }
+        }
+
+        private static List<Entry> Load(string path)
+        {
+            List<Entry> entries = new();
+
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    Logger.Notice.Print(LogClass.Cpu, "DIAGNOSTICS: JIT warm start has no profile for this title yet; recording this session.");
+                    return entries;
+                }
+
+                using BinaryReader reader = new(File.OpenRead(path));
+
+                if (reader.ReadInt32() != Magic || reader.ReadInt32() != Version)
+                {
+                    Logger.Notice.Print(LogClass.Cpu, "DIAGNOSTICS: JIT warm start ignored a profile from another version.");
+                    return entries;
+                }
+
+                int count = Math.Min(reader.ReadInt32(), MaxEntries);
+
+                for (int index = 0; index < count; index++)
+                {
+                    ulong address = reader.ReadUInt64();
+                    uint length = reader.ReadUInt32();
+                    ulong low = reader.ReadUInt64();
+                    ulong high = reader.ReadUInt64();
+                    byte mode = reader.ReadByte();
+
+                    entries.Add(new Entry(address, length, new Hash128(low, high), mode));
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                Logger.Warning?.Print(LogClass.Cpu, $"JIT warm start could not read its profile: {exception.Message}");
+                entries.Clear();
+            }
+
+            return entries;
+        }
+
+        private static void Save()
+        {
+            lock (_saveLock)
+            {
+                bool added = false;
+
+                while (_recorded.TryDequeue(out Entry entry))
+                {
+                    if (_entries.Count < MaxEntries && _known.Add(entry.Address))
+                    {
+                        _entries.Add(entry);
+                        added = true;
+                    }
+                }
+
+                if (!added || _path == null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(_path));
+
+                    string temporaryPath = _path + ".tmp";
+
+                    using (BinaryWriter writer = new(File.Create(temporaryPath)))
+                    {
+                        writer.Write(Magic);
+                        writer.Write(Version);
+                        writer.Write(_entries.Count);
+
+                        foreach (Entry entry in _entries)
+                        {
+                            writer.Write(entry.Address);
+                            writer.Write(entry.Length);
+                            writer.Write(entry.Hash.Low);
+                            writer.Write(entry.Hash.High);
+                            writer.Write(entry.Mode);
+                        }
+                    }
+
+                    File.Move(temporaryPath, _path, overwrite: true);
+
+                    Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: JIT warm start profile saved with {_entries.Count} functions.");
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    Logger.Warning?.Print(LogClass.Cpu, $"JIT warm start could not save its profile: {exception.Message}");
+                }
+            }
+        }
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/Translator.cs",
+    """            GuestCpuProfiler.Configure();
+""",
+    """            GuestCpuProfiler.Configure();
+            JitWarmStart.Configure();
+"""
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/Translator.cs",
+    """            NativeInterface.RegisterThread(context, Memory, this);
+
+            Stubs.DispatchLoop(context.NativeContextPtr, address);
+""",
+    """            NativeInterface.RegisterThread(context, Memory, this);
+
+            JitWarmStart.OnExecute(this);
+
+            Stubs.DispatchLoop(context.NativeContextPtr, address);
+"""
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/Translator.cs",
+    """                CompiledFunction func = Compile(address, mode);
+
+#pragma warning disable CA1416
+                return _dualMappedNoWxCache.Map(func.Code, address, (ulong)func.GuestCodeLength);
+#pragma warning restore CA1416
+            }
+""",
+    """                CompiledFunction func = Compile(address, mode);
+
+                JitWarmStart.Record(this, address, func.GuestCodeLength, mode);
+
+#pragma warning disable CA1416
+                return _dualMappedNoWxCache.Map(func.Code, address, (ulong)func.GuestCodeLength);
+#pragma warning restore CA1416
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/Translator.cs",
+    """        private TranslatedFunction GetOrTranslate(ulong address, ExecutionMode mode)
+""",
+    """        internal bool SupportsWarmStart => _dualMappedNoWxCache != null;
+
+        /// <summary>
+        /// Translates a function ahead of the game needing it (JIT warm start).
+        /// </summary>
+        /// <returns>False if it was already translated</returns>
+        internal bool WarmTranslate(ulong address, ExecutionMode mode)
+        {
+#pragma warning disable CA1416
+            if (_disposed || _dualMappedNoWxCache == null || _dualMappedNoWxCache.TryGetCachedFunction(address, out _))
+            {
+                return false;
+            }
+
+            CompiledFunction func = AarchCompiler.Compile(CpuPresets.CortexA57, Memory, address, FunctionTable, Stubs.DispatchStub, mode, RuntimeInformation.ProcessArchitecture);
+
+            _dualMappedNoWxCache.Map(func.Code, address, (ulong)func.GuestCodeLength);
+#pragma warning restore CA1416
+
+            return true;
+        }
+
+        private TranslatedFunction GetOrTranslate(ulong address, ExecutionMode mode)
+"""
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/Translator.cs",
+    """            if (!_disposed)
+            {
+                if (disposing)
+                {
+""",
+    """            if (!_disposed)
+            {
+                if (disposing)
+                {
+                    JitWarmStart.OnDispose(this);
+
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_PARALLEL_CACHE_LOAD", (nativeSettingsManager.experimentalParallelCacheLoad(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_PARALLEL_CACHE_LOAD", (nativeSettingsManager.experimentalParallelCacheLoad(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_JIT_WARM_START", (nativeSettingsManager.experimentalJitWarmStart(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("JIT Warm Start", icon: "flame",
+                                isOn: nativeSettingsManager.experimentalJitWarmStart(false).projectedValue,
+                                info: "Experimental: remembers which game code was translated and translates it in the background at the next launch, so reaching new areas stutters less. The first session with this on only records. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Cpu/LightningJit/JitWarmStart.cs", "MELONX_JIT_WARM_START")
+assert_contains("src/Ryujinx.Cpu/LightningJit/Translator.cs", "JitWarmStart.Record(this, address, func.GuestCodeLength, mode);")
+assert_contains("src/Ryujinx.Cpu/LightningJit/Translator.cs", "JitWarmStart.OnExecute(this);")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalJitWarmStart(false).projectedValue")
