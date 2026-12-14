@@ -7592,3 +7592,45 @@ add_experimental_toggle(
     "Experimental: holds the game's frame rate (30 or 60) at the highest resolution that keeps it. Your Resolution Scale is the most it will use and 1x the least; it steps 0.25x at a time, at least 8 seconds apart, and undoes a step that does not help. Set Resolution Scale to the highest you want. Each step can cause one short hitch. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/Window.cs", "AdaptiveResolution.OnPresent();")
+
+# Patch 75: Resolution Headroom Boost (MELONX_RESOLUTION_BOOST, default off; needs Adaptive Resolution).
+# Adaptive Resolution never goes above the configured scale. With this on, it may rise up to 1x above
+# it (at most 3x in total), but only while the device thermal state is Nominal or Fair; at Serious or
+# above, or when the state cannot be read, the ceiling is the configured scale again. Rises above the
+# setting use the same 20 s-at-target rule and are undone if they cost frame rate.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """        private static bool BoostAllowed => false;
+        private static float BoostRange => 0f;
+""",
+    """        private const float MaxBoostedScale = 3.0f;
+        private const float BoostLimit = 1.0f;
+        private static bool _boost;
+
+        // Headroom boost: only while the device is cool.
+        private static bool BoostAllowed => _boost && ThermalGuard.State is ThermalGuard.Nominal or ThermalGuard.Fair;
+        private static float BoostRange => Math.Max(0f, Math.Min(_configuredScale + BoostLimit, MaxBoostedScale) - _configuredScale);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: adaptive resolution={Enabled}{(Enabled ? $" (floor {Floor}x, steps of {Step}x, ceiling = Resolution Scale{(BoostAllowed ? $" + {BoostRange}x headroom boost" : "")})" : "")}.");
+""",
+    """            _boost = Environment.GetEnvironmentVariable("MELONX_RESOLUTION_BOOST") == "1";
+
+            if (_boost && Enabled)
+            {
+                ThermalGuard.StartPolling();
+            }
+
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: adaptive resolution={Enabled}{(Enabled ? $" (floor {Floor}x, steps of {Step}x, ceiling = Resolution Scale)" : "")}, headroom boost={_boost}{(_boost ? $" (up to +{BoostLimit}x, max {MaxBoostedScale}x, while thermal state is Nominal or Fair{(Enabled ? "" : "; has no effect without Adaptive Resolution")})" : "")}.");
+"""
+)
+add_experimental_toggle(
+    "MELONX_RESOLUTION_BOOST",
+    "experimentalResolutionBoost",
+    "Resolution Headroom Boost",
+    "arrow.up.forward.app",
+    "Experimental, needs Adaptive Resolution: lets it go up to 1x above your Resolution Scale (3x at most) while the iPad is cool and the game holds its frame rate, and back down when it warms up. Higher scales use much more memory. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs", "private static bool BoostAllowed => _boost && ThermalGuard.State is ThermalGuard.Nominal or ThermalGuard.Fair;")
