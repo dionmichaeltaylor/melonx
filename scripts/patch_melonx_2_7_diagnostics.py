@@ -8047,3 +8047,88 @@ add_experimental_toggle(
     "Experimental: when the game renders above your screen's resolution (Resolution Scale above 1x on a 1080p TV), shrinks the frame with the Area filter, which uses every rendered pixel, instead of bilinear, which skips most of them. Gives smoother edges at the same GPU cost. Only applies with the Bilinear or Nearest scaling filter. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "_supersampleFilter ??= new AreaScalingFilter(_gd, _device);")
+
+# Patch 78: Larger Texture Cache (MELONX_LARGE_TEXTURE_CACHE, default off).
+# On this iPad the texture cache keeps at most 768 MiB and 2048 textures it is not currently using.
+# Past that the least recently used are dropped: if the GPU wrote to one, its contents are first read
+# back into guest memory (a wait for the GPU), and the next time the game uses it, it is created and
+# uploaded again. Render targets at a raised Resolution Scale are 4-9x larger, so they fill the
+# limit quickly. With the toggle on, the limit is 1.5 GiB and 4096 textures; Host Memory Budget
+# Tracking, if on, still trims the cache under memory pressure. Evictions, and those that needed a
+# read-back, are logged every 30 s with the toggle off as well.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/AutoDeleteCache.cs",
+    """        private const int MaxCapacity = 2048;
+""",
+    """        private const int MaxCapacity = 2048;
+        private const int LargeMaxCapacity = 4096;
+        private const ulong LargeUnifiedTextureSizeCapacity = 1536 * 1024 * 1024UL;
+        private int _maxEntries = MaxCapacity;
+        private long _evictions;
+        private long _evictionFlushes;
+        private long _lastEvictionReport = System.Diagnostics.Stopwatch.GetTimestamp();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/AutoDeleteCache.cs",
+    """                Logger.Info?.Print(LogClass.Gpu, $"AutoDelete cache memory limit: {_maxCacheMemoryUsage / MiB} MiB (Apple unified memory, from {basis})");
+""",
+    """                Logger.Info?.Print(LogClass.Gpu, $"AutoDelete cache memory limit: {_maxCacheMemoryUsage / MiB} MiB (Apple unified memory, from {basis})");
+
+                bool largeCache = Environment.GetEnvironmentVariable("MELONX_LARGE_TEXTURE_CACHE") == "1";
+
+                if (largeCache)
+                {
+                    _maxCacheMemoryUsage = Math.Max(_maxCacheMemoryUsage, LargeUnifiedTextureSizeCapacity);
+                    _maxEntries = LargeMaxCapacity;
+                }
+
+                Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: larger texture cache={largeCache}; limit {_maxCacheMemoryUsage / MiB} MiB, {_maxEntries} textures.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/AutoDeleteCache.cs",
+    """            while (_textures.Count > MaxCapacity ||
+""",
+    """            while (_textures.Count > _maxEntries ||
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/AutoDeleteCache.cs",
+    """            Texture oldestTexture = _textures.First.Value;
+
+            _totalSize -= oldestTexture.CacheSize;
+            oldestTexture.CacheSize = 0;
+
+            if (!oldestTexture.CheckModified(false))
+            {
+""",
+    """            Texture oldestTexture = _textures.First.Value;
+
+            _totalSize -= oldestTexture.CacheSize;
+            oldestTexture.CacheSize = 0;
+            _evictions++;
+
+            long evictionNow = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            if (evictionNow - _lastEvictionReport >= 30 * System.Diagnostics.Stopwatch.Frequency)
+            {
+                Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: texture cache evictions over {(evictionNow - _lastEvictionReport) / (double)System.Diagnostics.Stopwatch.Frequency:F0} s: {_evictions} ({_evictionFlushes} read back from the GPU first); cache {_totalSize / MiB}/{_maxCacheMemoryUsage / MiB} MiB, {_textures.Count}/{_maxEntries} textures.");
+                _evictions = 0;
+                _evictionFlushes = 0;
+                _lastEvictionReport = evictionNow;
+            }
+
+            if (!oldestTexture.CheckModified(false))
+            {
+                _evictionFlushes++;
+"""
+)
+add_experimental_toggle(
+    "MELONX_LARGE_TEXTURE_CACHE",
+    "experimentalLargeTextureCache",
+    "Larger Texture Cache",
+    "photo.stack",
+    "Experimental: keeps up to 1.5 GB of textures the game is not using right now (instead of 768 MB), so returning to an area or turning the camera re-creates and re-uploads fewer of them, and fewer GPU results have to be read back first. Uses more memory; best with Host Memory Budget Tracking on. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/Image/AutoDeleteCache.cs", "while (_textures.Count > _maxEntries ||")
