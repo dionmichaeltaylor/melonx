@@ -5819,3 +5819,117 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "_pipelineQueue.AddBurstWorkers(2);")
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "TryTake(demandOnly, burstOnly)")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalCompileBurst(false).projectedValue")
+
+# Patch 63: Compile Thread QoS (MELONX_COMPILE_QOS, default off).
+# The iPad Air M2 has four performance and four efficiency cores. During play the render, GPU
+# and guest threads already use most of the performance cores (build 133: 60%, 59%, 34%, 26%, 26%),
+# while speculative pipeline compiles (50-97 ms each) compete with them for the same cores. With
+# the toggle on, compile threads tag themselves per job: speculative work after loading runs at
+# utility QoS, which the scheduler keeps on efficiency cores, and demanded or loading-phase work at
+# user-initiated QoS. Thread priorities are unchanged.
+(ROOT / "src/Ryujinx.Graphics.Vulkan/CompileThreadQos.cs").write_text("""using Ryujinx.Common.Logging;
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace Ryujinx.Graphics.Vulkan
+{
+    /// <summary>
+    /// Experimental: sets the Apple quality-of-service class of compile threads per job.
+    /// Controlled by MELONX_COMPILE_QOS (default off).
+    /// </summary>
+    static partial class CompileThreadQos
+    {
+        private const int QosClassUserInitiated = 0x19;
+        private const int QosClassUtility = 0x11;
+
+        [ThreadStatic]
+        private static int _currentClass;
+
+        private static int _loggedResult;
+
+        public static bool Enabled { get; private set; }
+
+        [LibraryImport("libc")]
+        private static partial int pthread_set_qos_class_self_np(int qosClass, int relativePriority);
+
+        public static void Configure()
+        {
+            Enabled = (OperatingSystem.IsIOS() || OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()) &&
+                BackgroundCompilationScheduler.ExperimentalFlag("MELONX_COMPILE_QOS", false);
+
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: compile thread QoS={Enabled}{(Enabled ? " (speculative after loading: utility; demanded and loading: user-initiated)" : "")}.");
+        }
+
+        /// <summary>
+        /// Called by a compile thread before it runs a job.
+        /// </summary>
+        public static void ApplyForJob(bool demanded, bool loadingPhase)
+        {
+            if (!Enabled)
+            {
+                return;
+            }
+
+            int qosClass = demanded || loadingPhase ? QosClassUserInitiated : QosClassUtility;
+
+            if (_currentClass == qosClass)
+            {
+                return;
+            }
+
+            _currentClass = qosClass;
+
+            int result = pthread_set_qos_class_self_np(qosClass, 0);
+
+            if (Interlocked.Exchange(ref _loggedResult, 1) == 0)
+            {
+                Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: compile thread QoS first change {(result == 0 ? "applied" : $"failed, error {result}")}.");
+            }
+        }
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            bool compileBurst = ExperimentalFlag("MELONX_COMPILE_BURST", false);
+""",
+    """            CompileThreadQos.Configure();
+
+            bool compileBurst = ExperimentalFlag("MELONX_COMPILE_BURST", false);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                    if (burstOnly)
+                    {
+                        long burstJobs = Interlocked.Increment(ref _burstJobs);
+""",
+    """                    CompileThreadQos.ApplyForJob(item.Demanded || demandOnly, _loadingPhase);
+
+                    if (burstOnly)
+                    {
+                        long burstJobs = Interlocked.Increment(ref _burstJobs);
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_COMPILE_BURST", (nativeSettingsManager.experimentalCompileBurst(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_COMPILE_BURST", (nativeSettingsManager.experimentalCompileBurst(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_COMPILE_QOS", (nativeSettingsManager.experimentalCompileQos(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Efficiency-Core Background Compiles", icon: "leaf",
+                                isOn: nativeSettingsManager.experimentalCompileQos(false).projectedValue,
+                                info: "Experimental: once the game has loaded, shader compiles the game is not yet waiting for run at a lower system priority that keeps them on the efficiency cores, leaving the performance cores to the game. Compiles the game is waiting for keep their priority. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/CompileThreadQos.cs", "MELONX_COMPILE_QOS")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "CompileThreadQos.ApplyForJob(item.Demanded || demandOnly, _loadingPhase);")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalCompileQos(false).projectedValue")
