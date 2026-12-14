@@ -7957,3 +7957,93 @@ add_experimental_toggle(
     "Experimental: gives each frame of a 30 fps game an even two refreshes on screen, instead of showing it the moment it is ready, which on a 60 Hz TV causes uneven 16/50 ms frames. Uses the display's real timestamps; late frames are shown at once. Can add up to one frame of input delay. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "presentInfo.PNext = &presentTimes;")
+
+# Patch 77: Supersampled Output (MELONX_SUPERSAMPLE_OUTPUT, default off).
+# At a Resolution Scale above the screen (for example 2x docked, 3840x2160, on a 1080p TV) the frame
+# is shrunk with one bilinear sample per screen pixel, which skips most of the rendered pixels: the
+# extra resolution costs GPU time but the picture still aliases. With the toggle on, when the frame
+# is at least 1.25x larger than the area it is drawn to and the scaling filter is Bilinear or
+# Nearest, the existing Area filter averages every source pixel instead (supersampling). Smaller
+# frames, FSR, Area and MetalFX are unchanged.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """        private bool _colorSpacePassthroughEnabled;
+""",
+    """        private bool _colorSpacePassthroughEnabled;
+
+        // Supersampled output (experimental).
+        private readonly bool _supersampleOutput = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_SUPERSAMPLE_OUTPUT", false);
+        private AreaScalingFilter _supersampleFilter;
+        private long _supersampledFrames;
+        private bool _loggedSupersample;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            _surface = surface;
+
+            CreateSwapchain();
+""",
+    """            _surface = surface;
+
+            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: supersampled output={_supersampleOutput}.");
+
+            CreateSwapchain();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            if (metalFxPrepared)
+            {
+                ClearSwapchain(cbs.CommandBuffer, swapchainImage);
+            }
+            else if (_scalingFilter != null)
+""",
+    """            if (metalFxPrepared)
+            {
+                ClearSwapchain(cbs.CommandBuffer, swapchainImage);
+            }
+            else if (_supersampleOutput && _scalingFilter == null && !view.Info.Target.IsMultisample &&
+                (Math.Abs(srcX1 - srcX0) * 4 >= dstWidth * 5 || Math.Abs(srcY1 - srcY0) * 4 >= dstHeight * 5))
+            {
+                // Supersampled output: average every rendered pixel when shrinking the frame.
+                _supersampleFilter ??= new AreaScalingFilter(_gd, _device);
+                _supersampleFilter.Run(
+                    view,
+                    cbs,
+                    _swapchainImageViews[nextImage].GetImageViewForAttachment(),
+                    _format,
+                    _width,
+                    _height,
+                    sourceRegion,
+                    new Extents2D(dstX0, dstY0, dstX1, dstY1));
+
+                if (!_loggedSupersample || (++_supersampledFrames & 4095) == 0)
+                {
+                    _loggedSupersample = true;
+                    Ryujinx.Common.Logging.Logger.Notice.Print(
+                        Ryujinx.Common.Logging.LogClass.Gpu,
+                        $"DIAGNOSTICS: supersampled output {Math.Abs(srcX1 - srcX0)}x{Math.Abs(srcY1 - srcY0)} -> {dstWidth}x{dstHeight} (Area filter).");
+                }
+            }
+            else if (_scalingFilter != null)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """                _effect?.Dispose();
+                _scalingFilter?.Dispose();
+""",
+    """                _effect?.Dispose();
+                _scalingFilter?.Dispose();
+                _supersampleFilter?.Dispose();
+"""
+)
+add_experimental_toggle(
+    "MELONX_SUPERSAMPLE_OUTPUT",
+    "experimentalSupersampleOutput",
+    "Supersampled Output",
+    "square.grid.3x3",
+    "Experimental: when the game renders above your screen's resolution (Resolution Scale above 1x on a 1080p TV), shrinks the frame with the Area filter, which uses every rendered pixel, instead of bilinear, which skips most of them. Gives smoother edges at the same GPU cost. Only applies with the Bilinear or Nearest scaling filter. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "_supersampleFilter ??= new AreaScalingFilter(_gd, _device);")
