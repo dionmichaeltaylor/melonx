@@ -6388,3 +6388,115 @@ replace_once(
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "MELONX_FULL_PIPELINE_PREBUILD")
 assert_contains("src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs", "FullPipelinePrebuildEnabled ? 128 : 4;")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalFullPipelinePrebuild(false).projectedValue")
+
+# Patch 69: Loading Compile Lanes (MELONX_LOADING_COMPILE_LANES, default off).
+# While a game loads, the first frame is held until loading-time compiles drain, so nothing else
+# needs the CPU, yet only three pipeline lanes and two shader lanes compile (the iPad Air M2 has
+# eight cores). With the toggle on, two more pipeline lanes (one per worker cache shard, so none
+# compiles uncached) and two more shader lanes take any
+# compile work during the loading phase only, then exit once it ends.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            bool compileBurst = ExperimentalFlag("MELONX_COMPILE_BURST", false);
+""",
+    """            bool loadingLanes = ExperimentalFlag("MELONX_LOADING_COMPILE_LANES", false);
+
+            if (loadingLanes)
+            {
+                _pipelineQueue.AddLoadingWorkers(2);
+                _shaderQueue.AddLoadingWorkers(2);
+            }
+
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: loading compile lanes={loadingLanes}{(loadingLanes ? " (pipeline +2, shader +2, loading phase only)" : "")}.");
+
+            bool compileBurst = ExperimentalFlag("MELONX_COMPILE_BURST", false);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            public Task Schedule(Action<int> action, bool highPriority, bool demanded = false)
+""",
+    """            /// <summary>
+            /// Adds lanes that take any work while the game is loading and exit once loading ends.
+            /// </summary>
+            public void AddLoadingWorkers(int count)
+            {
+                for (int index = 0; index < count; index++)
+                {
+                    int workerIndex = _threads.Length + 16 + index;
+
+                    Thread thread = new(() => WorkerLoop(workerIndex, demandOnly: false, burstOnly: false, loadingOnly: true))
+                    {
+                        IsBackground = true,
+                        Name = $"Vulkan {_name} Loading Compile {index}",
+                        Priority = ThreadPriority.Normal,
+                    };
+
+                    _burstThreads.Add(thread);
+                    thread.Start();
+                }
+            }
+
+            public Task Schedule(Action<int> action, bool highPriority, bool demanded = false)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            private void WorkerLoop(int workerIndex, bool demandOnly, bool burstOnly = false)
+            {""",
+    """            private void WorkerLoop(int workerIndex, bool demandOnly, bool burstOnly = false, bool loadingOnly = false)
+            {"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                        while ((item = TryTake(demandOnly, burstOnly)) == null)
+                        {
+                            if (_stopping)
+                            {
+                                return;
+                            }
+""",
+    """                        while ((item = TryTake(demandOnly, burstOnly, loadingOnly)) == null)
+                        {
+                            if (_stopping || (loadingOnly && !_loadingPhase))
+                            {
+                                return;
+                            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            private WorkItem TryTake(bool demandOnly, bool burstOnly = false)
+            {
+""",
+    """            private WorkItem TryTake(bool demandOnly, bool burstOnly = false, bool loadingOnly = false)
+            {
+                // Loading lanes stop taking work once the first frame has been presented.
+                if (loadingOnly && !_loadingPhase)
+                {
+                    return null;
+                }
+
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_FULL_PIPELINE_PREBUILD", (nativeSettingsManager.experimentalFullPipelinePrebuild(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_FULL_PIPELINE_PREBUILD", (nativeSettingsManager.experimentalFullPipelinePrebuild(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_LOADING_COMPILE_LANES", (nativeSettingsManager.experimentalLoadingCompileLanes(false).value as Bool) ? "1" : "0", 1)
+"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Loading Compile Lanes", icon: "square.grid.3x3.fill",
+                                isOn: nativeSettingsManager.experimentalLoadingCompileLanes(false).projectedValue,
+                                info: "Experimental: while a game loads, four extra threads help build shaders and pipelines, so loading (especially with Full Pipeline Prebuild) finishes sooner. They stop once the game starts. Applies to the next game launch.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house","""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "_pipelineQueue.AddLoadingWorkers(2);")
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "TryTake(demandOnly, burstOnly, loadingOnly)")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalLoadingCompileLanes(false).projectedValue")
