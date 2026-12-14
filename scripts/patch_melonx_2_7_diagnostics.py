@@ -8258,3 +8258,176 @@ add_experimental_toggle(
     "Experimental: sends texture uploads through a shared 64 MB upload area instead of creating and destroying a GPU buffer for each one, and gives buffer uploads more room before they wait for the GPU. Aimed at stutter when new areas and assets stream in. Uses 48 MB more memory. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/TextureView.cs", "private bool TrySetDataStaged(")
+
+# Patch 80: Parallel Texture Deswizzle (MELONX_PARALLEL_DESWIZZLE, default off).
+# Switch textures are stored in the GPU's block-linear layout and are converted to a linear layout on
+# the GPU thread, one row at a time on one core, before each upload; a big texture blocks the frame
+# while this runs. With the toggle on, conversions producing 512 KiB or more are split into chunks of
+# about 64 KiB of rows and run on several cores. Every row is written to the same place with the same
+# bytes as the single-core loop. Counts are logged.
+replace_once(
+    "src/Ryujinx.Graphics.Texture/LayoutConverter.cs",
+    """        public const int HostStrideAlignment = 4;
+""",
+    """        public const int HostStrideAlignment = 4;
+
+        /// <summary>
+        /// Experimental: split large block-linear to linear conversions across cores.
+        /// </summary>
+        public static bool ParallelDeswizzle { get; set; }
+
+        private const long ParallelThresholdBytes = 512 * 1024;
+        private const int ParallelChunkBytes = 64 * 1024;
+        private static long _parallelConversions;
+        private static long _parallelBytes;
+
+        private static unsafe void ConvertParallel<T>(
+            byte* outBase,
+            byte* dataPtr,
+            int layers,
+            int sliceDepth,
+            int h,
+            int w,
+            int xStart,
+            int strideTrunc,
+            int strideTrunc64,
+            int outStrideGap,
+            int bytesPerPixel,
+            int layerSize,
+            int mipOffset,
+            int wAligned,
+            int gobBlocksInY,
+            int gobBlocksInZ) where T : unmanaged
+        {
+            // Bytes each row advances the output by, exactly as in the single-core loop.
+            int rowAdvance = strideTrunc64 + (strideTrunc - strideTrunc64) + Math.Max(0, w - xStart) * bytesPerPixel + outStrideGap;
+            int totalRows = layers * sliceDepth * h;
+            int rowsPerChunk = Math.Max(8, ParallelChunkBytes / Math.Max(1, rowAdvance));
+            int chunks = (totalRows + rowsPerChunk - 1) / rowsPerChunk;
+            nint outAddress = (nint)outBase;
+            nint inAddress = (nint)dataPtr;
+
+            System.Threading.Tasks.Parallel.For(0, chunks, chunk =>
+            {
+                byte* outStart = (byte*)outAddress;
+                byte* input = (byte*)inAddress;
+                BlockLinearLayout layout = new(wAligned, h, gobBlocksInY, gobBlocksInZ, bytesPerPixel);
+                int first = chunk * rowsPerChunk;
+                int last = Math.Min(totalRows, first + rowsPerChunk);
+                int currentZ = -1;
+
+                for (int row = first; row < last; row++)
+                {
+                    int slice = row / h;
+                    int y = row - slice * h;
+                    int layer = slice / sliceDepth;
+                    int z = slice - layer * sliceDepth;
+
+                    if (z != currentZ)
+                    {
+                        layout.SetZ(z);
+                        currentZ = z;
+                    }
+
+                    layout.SetY(y);
+
+                    byte* inBaseOffset = input + (layer * layerSize + mipOffset);
+                    byte* outPtr = outStart + (long)row * rowAdvance;
+
+                    for (int x = 0; x < strideTrunc64; x += 64, outPtr += 64)
+                    {
+                        byte* offset = inBaseOffset + layout.GetOffsetWithLineOffset64(x);
+                        byte* offset2 = offset + 0x20;
+                        byte* offset3 = offset + 0x100;
+                        byte* offset4 = offset + 0x120;
+
+                        Vector128<byte> value = *(Vector128<byte>*)offset;
+                        Vector128<byte> value2 = *(Vector128<byte>*)offset2;
+                        Vector128<byte> value3 = *(Vector128<byte>*)offset3;
+                        Vector128<byte> value4 = *(Vector128<byte>*)offset4;
+
+                        *(Vector128<byte>*)outPtr = value;
+                        *(Vector128<byte>*)(outPtr + 16) = value2;
+                        *(Vector128<byte>*)(outPtr + 32) = value3;
+                        *(Vector128<byte>*)(outPtr + 48) = value4;
+                    }
+
+                    for (int x = strideTrunc64; x < strideTrunc; x += 16, outPtr += 16)
+                    {
+                        byte* offset = inBaseOffset + layout.GetOffsetWithLineOffset16(x);
+
+                        *(Vector128<byte>*)outPtr = *(Vector128<byte>*)offset;
+                    }
+
+                    for (int x = xStart; x < w; x++, outPtr += bytesPerPixel)
+                    {
+                        byte* offset = inBaseOffset + layout.GetOffset(x);
+
+                        *(T*)outPtr = *(T*)offset;
+                    }
+                }
+            });
+
+            long conversions = System.Threading.Interlocked.Increment(ref _parallelConversions);
+            long bytes = System.Threading.Interlocked.Add(ref _parallelBytes, (long)totalRows * rowAdvance);
+
+            if ((conversions & 1023) == 1)
+            {
+                Ryujinx.Common.Logging.Logger.Notice.Print(
+                    Ryujinx.Common.Logging.LogClass.Gpu,
+                    $"DIAGNOSTICS: parallel texture deswizzle conversions={conversions}, {bytes / (1024 * 1024)} MiB.");
+            }
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Texture/LayoutConverter.cs",
+    """                        byte* outPtr = outputPtr + outOffs;
+                        for (int layer = 0; layer < layers; layer++)
+""",
+    """                        if (ParallelDeswizzle && (long)stride * h * sd * layers >= ParallelThresholdBytes)
+                        {
+                            ConvertParallel<T>(
+                                outputPtr + outOffs,
+                                dataPtr,
+                                layers,
+                                sd,
+                                h,
+                                w,
+                                xStart,
+                                strideTrunc,
+                                strideTrunc64,
+                                outStrideGap,
+                                bytesPerPixel,
+                                sizeInfo.LayerSize,
+                                sizeInfo.GetMipOffset(level),
+                                wAligned,
+                                mipGobBlocksInY,
+                                mipGobBlocksInZ);
+
+                            outOffs += stride * h * d * layers;
+
+                            return true;
+                        }
+
+                        byte* outPtr = outputPtr + outOffs;
+                        for (int layer = 0; layer < layers; layer++)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """            AdaptiveResolution.Configure();
+""",
+    """            AdaptiveResolution.Configure();
+            Ryujinx.Graphics.Texture.LayoutConverter.ParallelDeswizzle = Environment.GetEnvironmentVariable("MELONX_PARALLEL_DESWIZZLE") == "1";
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: parallel texture deswizzle={Ryujinx.Graphics.Texture.LayoutConverter.ParallelDeswizzle}.");
+"""
+)
+add_experimental_toggle(
+    "MELONX_PARALLEL_DESWIZZLE",
+    "experimentalParallelDeswizzle",
+    "Parallel Texture Deswizzle",
+    "square.split.2x2",
+    "Experimental: converts large textures from the Switch GPU's memory layout on several CPU cores at once instead of one, so the frame waits less when new textures load. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Texture/LayoutConverter.cs", "if (ParallelDeswizzle && (long)stride * h * sd * layers >= ParallelThresholdBytes)")
