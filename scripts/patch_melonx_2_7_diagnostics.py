@@ -8630,3 +8630,275 @@ add_experimental_toggle(
     "Experimental: sends the end of each frame's GPU work before waiting for a free screen image, instead of after, so the GPU is not left idle while the emulator waits for the display. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "// Let the GPU start on the frame's remaining work while we wait for a screen image.")
+
+# Patch 83: Dynamic Pipeline State (MELONX_DYNAMIC_PIPELINE_STATE).
+# Cull mode, front face, depth test/write/compare and stencil test/ops become Vulkan
+# extended dynamic state. They are removed from the pipeline key, so one compiled pipeline
+# serves every combination of them. On MoltenVK these are Metal encoder state anyway, so each
+# avoided variant is an avoided SPIR-V to MSL conversion and Metal pipeline compile.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """            if (Api.TryGetDeviceExtension(_instance.Instance, _device, out ExtExtendedDynamicState extendedDynamicStateApi))
+            {
+                ExtendedDynamicStateApi = extendedDynamicStateApi;
+            }
+""",
+    """            if (Api.TryGetDeviceExtension(_instance.Instance, _device, out ExtExtendedDynamicState extendedDynamicStateApi))
+            {
+                ExtendedDynamicStateApi = extendedDynamicStateApi;
+            }
+
+            bool dynamicFixedFunctionRequested = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_DYNAMIC_PIPELINE_STATE", false);
+            DynamicFixedFunction = dynamicFixedFunctionRequested && ExtendedDynamicStateApi != null;
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: dynamic pipeline state={DynamicFixedFunction}{(dynamicFixedFunctionRequested && !DynamicFixedFunction ? " (requested, but VK_EXT_extended_dynamic_state is unavailable)" : "")}{(DynamicFixedFunction ? " (cull, front face, depth and stencil state set per draw; removed from pipeline keys)" : "")}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """        internal ExtExtendedDynamicState ExtendedDynamicStateApi { get; private set; }
+""",
+    """        internal ExtExtendedDynamicState ExtendedDynamicStateApi { get; private set; }
+        internal bool DynamicFixedFunction { get; private set; }
+"""
+)
+
+# Pipeline creation: declare the extra dynamic states and expose the key mask.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineState.cs",
+    """        private const int MaxDynamicStatesCount = 9;
+""",
+    """        private const int MaxDynamicStatesCount = 16;
+
+        // Id6 bits for depth compare op (24-26), stencil ops (27-50), cull mode (51-52),
+        // front face (56), depth test (58), depth write (59) and stencil test (61).
+        public const ulong DynamicFixedFunctionMask =
+            (((1UL << 29) - 1) << 24) | (1UL << 56) | (1UL << 58) | (1UL << 59) | (1UL << 61);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineState.cs",
+    """                if (supportsFeedbackLoopDynamicState)
+                {
+                    dynamicStates[dynamicStatesCount++] = DynamicState.AttachmentFeedbackLoopEnableExt;
+                }
+""",
+    """                if (supportsFeedbackLoopDynamicState)
+                {
+                    dynamicStates[dynamicStatesCount++] = DynamicState.AttachmentFeedbackLoopEnableExt;
+                }
+
+                if (gd.DynamicFixedFunction)
+                {
+                    dynamicStates[dynamicStatesCount++] = DynamicState.CullModeExt;
+                    dynamicStates[dynamicStatesCount++] = DynamicState.FrontFaceExt;
+                    dynamicStates[dynamicStatesCount++] = DynamicState.DepthTestEnableExt;
+                    dynamicStates[dynamicStatesCount++] = DynamicState.DepthWriteEnableExt;
+                    dynamicStates[dynamicStatesCount++] = DynamicState.DepthCompareOpExt;
+                    dynamicStates[dynamicStatesCount++] = DynamicState.StencilTestEnableExt;
+                    dynamicStates[dynamicStatesCount++] = DynamicState.StencilOpExt;
+                }
+"""
+)
+
+# Guest-state pipelines (disk cache and initial background compiles) use the same reduced key.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineConverter.cs",
+    """            pipeline.Internal.LogicOpsAllowed = attachmentCount == 0 || !allFormatsFloatOrSrgb;
+
+            return pipeline;
+""",
+    """            pipeline.Internal.LogicOpsAllowed = attachmentCount == 0 || !allFormatsFloatOrSrgb;
+
+            if (gd.DynamicFixedFunction)
+            {
+                pipeline.Internal.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+            }
+
+            return pipeline;
+"""
+)
+
+# Recorded manifests from runs without the toggle collapse onto the reduced key.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """                PipelineUid key = recorded[index];
+                examined++;
+""",
+    """                PipelineUid key = recorded[index];
+                examined++;
+
+                if (_gd.DynamicFixedFunction)
+                {
+                    key.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+                }
+"""
+)
+
+# Dynamic state tracking and replay.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """        private FeedbackLoopAspects _feedbackLoopAspects;
+""",
+    """        private FeedbackLoopAspects _feedbackLoopAspects;
+
+        private ulong _fixedFunctionBits;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """            FeedbackLoop = 1 << 5,
+            All = Blend | DepthBias | Scissor | Stencil | Viewport | FeedbackLoop,
+""",
+    """            FeedbackLoop = 1 << 5,
+            FixedFunction = 1 << 6,
+            All = Blend | DepthBias | Scissor | Stencil | Viewport | FeedbackLoop | FixedFunction,
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """        public void SetFeedbackLoop(FeedbackLoopAspects aspects)
+        {
+""",
+    """        /// <summary>
+        /// Takes the cull, front face, depth and stencil fields of a pipeline key (Id6) for replay
+        /// as extended dynamic state.
+        /// </summary>
+        public void SetFixedFunction(ulong id6)
+        {
+            ulong bits = id6 & PipelineState.DynamicFixedFunctionMask;
+
+            if (_fixedFunctionBits == bits)
+            {
+                return;
+            }
+
+            _fixedFunctionBits = bits;
+            _dirty |= DirtyFlags.FixedFunction;
+        }
+
+        public void SetFeedbackLoop(FeedbackLoopAspects aspects)
+        {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """            if ((_dirty & DirtyFlags.FeedbackLoop) == DirtyFlags.FeedbackLoop && gd.Capabilities.SupportsDynamicAttachmentFeedbackLoop)
+            {
+                RecordFeedbackLoop(gd.DynamicFeedbackLoopApi, commandBuffer);
+            }
+""",
+    """            if ((_dirty & DirtyFlags.FeedbackLoop) == DirtyFlags.FeedbackLoop && gd.Capabilities.SupportsDynamicAttachmentFeedbackLoop)
+            {
+                RecordFeedbackLoop(gd.DynamicFeedbackLoopApi, commandBuffer);
+            }
+
+            if ((_dirty & DirtyFlags.FixedFunction) == DirtyFlags.FixedFunction && gd.DynamicFixedFunction)
+            {
+                RecordFixedFunction(gd.ExtendedDynamicStateApi, commandBuffer);
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """        private readonly void RecordFeedbackLoop(ExtAttachmentFeedbackLoopDynamicState api, CommandBuffer commandBuffer)
+        {
+""",
+    """        private readonly void RecordFixedFunction(ExtExtendedDynamicState api, CommandBuffer commandBuffer)
+        {
+            PipelineState state = default;
+            state.Internal.Id6 = _fixedFunctionBits;
+
+            api.CmdSetCullMode(commandBuffer, state.CullMode);
+            api.CmdSetFrontFace(commandBuffer, state.FrontFace);
+            api.CmdSetDepthTestEnable(commandBuffer, state.DepthTestEnable);
+            api.CmdSetDepthWriteEnable(commandBuffer, state.DepthWriteEnable);
+            api.CmdSetDepthCompareOp(commandBuffer, state.DepthCompareOp);
+            api.CmdSetStencilTestEnable(commandBuffer, state.StencilTestEnable);
+            api.CmdSetStencilOp(
+                commandBuffer,
+                StencilFaceFlags.FaceFrontBit,
+                state.StencilFrontFailOp,
+                state.StencilFrontPassOp,
+                state.StencilFrontDepthFailOp,
+                state.StencilFrontCompareOp);
+            api.CmdSetStencilOp(
+                commandBuffer,
+                StencilFaceFlags.FaceBackBit,
+                state.StencilBackFailOp,
+                state.StencilBackPassOp,
+                state.StencilBackDepthFailOp,
+                state.StencilBackCompareOp);
+        }
+
+        private readonly void RecordFeedbackLoop(ExtAttachmentFeedbackLoopDynamicState api, CommandBuffer commandBuffer)
+        {
+"""
+)
+
+# Draw path: hand the real values to dynamic state, and look up / create the pipeline with
+# them cleared. The real values stay in _newState for everything else that reads them.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """            DynamicState.ReplayIfDirty(Gd, CommandBuffer);
+
+            if (_needsIndexBufferRebind && _indexBufferPattern == null)
+""",
+    """            if (Gd.DynamicFixedFunction)
+            {
+                DynamicState.SetFixedFunction(_newState.Internal.Id6);
+            }
+
+            DynamicState.ReplayIfDirty(Gd, CommandBuffer);
+
+            if (_needsIndexBufferRebind && _indexBufferPattern == null)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """            if (UpdateFeedbackLoop() || _graphicsStateDirty || Pbp != PipelineBindPoint.Graphics)
+            {
+                if (!CreatePipeline(
+                    PipelineBindPoint.Graphics,
+                    allowAsyncSkip: true,
+                    waitForBackgroundGraphicsPipeline: requiresCompletePipeline))
+                {
+                    return false;
+                }
+""",
+    """            if (UpdateFeedbackLoop() || _graphicsStateDirty || Pbp != PipelineBindPoint.Graphics)
+            {
+                ulong fullId6 = _newState.Internal.Id6;
+
+                if (Gd.DynamicFixedFunction)
+                {
+                    _newState.Internal.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+                }
+
+                bool created;
+
+                try
+                {
+                    created = CreatePipeline(
+                        PipelineBindPoint.Graphics,
+                        allowAsyncSkip: true,
+                        waitForBackgroundGraphicsPipeline: requiresCompletePipeline);
+                }
+                finally
+                {
+                    _newState.Internal.Id6 = fullId6;
+                }
+
+                if (!created)
+                {
+                    return false;
+                }
+"""
+)
+add_experimental_toggle(
+    "MELONX_DYNAMIC_PIPELINE_STATE",
+    "experimentalDynamicPipelineState",
+    "Dynamic Pipeline State",
+    "square.stack.3d.down.right",
+    "Experimental: sets cull, depth and stencil state per draw instead of baking it into each pipeline, so one compiled pipeline covers many draw states. Fewer pipelines to build means fewer compile stutters and faster loading. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs", "RecordFixedFunction(gd.ExtendedDynamicStateApi, commandBuffer);")
