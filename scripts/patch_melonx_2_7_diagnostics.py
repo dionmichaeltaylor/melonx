@@ -10546,8 +10546,10 @@ assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineBase.cs", "private bool Sho
 # Library, Settings); and button hints along the bottom. The layout, colours and moving light
 # background are original (drawn in code, no bundled or third-party art). Controller input uses
 # MeloNX's .menuNavigation (D-pad, left stick, bumpers, A, B); touch works on the iPad (tap a
-# tile to select it, tap again to start). On the iPad the home screen covers the tab view, and
-# Library and Settings open as sheets. On the TV the Settings button opens Settings on the iPad.
+# tile to select it, tap again to start). On the iPad the home screen covers the tab view; Library
+# and Settings step it aside and switch to that tab, and a floating Home button brings it back
+# (a sheet could not show the iPad's two-column Settings). On the TV the Settings button opens
+# Settings on the iPad.
 # While a TV is connected only the TV copy takes controller input. With the toggle off neither
 # copy is created, so the library, tab bar and AirPlay views behave exactly as before. Sound
 # hooks (sound/ambience) are empty here; patch 94 fills them in behind its own toggle.
@@ -10568,11 +10570,21 @@ enum ConsoleCue {
     case move, select, back, launch, denied
 }
 
-/// Lets the TV copy of the home screen ask the iPad copy to open a sheet.
-final class ConsoleHomeBridge {
+/// Shared by the iPad and TV copies: Settings and Library step the iPad console aside and open
+/// the regular tab, and a Home button brings it back.
+final class ConsoleHomeBridge: ObservableObject {
     static let shared = ConsoleHomeBridge()
 
-    let settingsRequests = PassthroughSubject<Void, Never>()
+    /// While true the iPad shows the regular tab view with a floating Home button.
+    @Published var iPadConsoleHidden = false
+
+    /// The tab the iPad should switch to once the console steps aside.
+    @Published var requestedTab: Tab?
+
+    func open(_ tab: Tab) {
+        requestedTab = tab
+        iPadConsoleHidden = true
+    }
 }
 
 enum ConsolePalette {
@@ -10593,15 +10605,53 @@ private enum ConsoleClock {
     }()
 }
 
-/// Shown over the tab view on the iPad when the "Console Home" setting is on.
+/// Shown over the tab view on the iPad when the "Console Home" setting is on. Settings and Library
+/// switch the tab view underneath and hide the console; the floating Home button shows it again.
 struct ConsoleHomeHost: View {
+    @Binding var selectedTab: Tab
     @ObservedObject private var settings = NativeSettingsManager.shared
+    @ObservedObject private var bridge = ConsoleHomeBridge.shared
 
-    init() {}
+    init(selectedTab: Binding<Tab>) {
+        _selectedTab = selectedTab
+    }
 
     var body: some View {
-        if (settings.experimentalConsoleHome(false).value as Bool) {
-            ConsoleHomeView(isExternal: false)
+        Group {
+            if (settings.experimentalConsoleHome(false).value as Bool) {
+                if bridge.iPadConsoleHidden {
+                    VStack {
+                        Spacer()
+
+                        HStack {
+                            Spacer()
+
+                            Button {
+                                bridge.iPadConsoleHidden = false
+                            } label: {
+                                Label("Home", systemImage: "house.fill")
+                                    .font(.headline)
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 12)
+                                    .background(Capsule().fill(ConsolePalette.highlight.opacity(0.92)))
+                                    .shadow(color: Color.black.opacity(0.3), radius: 8, x: 0, y: 3)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 24)
+                            .padding(.bottom, 90)
+                        }
+                    }
+                } else {
+                    ConsoleHomeView(isExternal: false)
+                }
+            }
+        }
+        .onReceive(bridge.$requestedTab) { tab in
+            guard let tab else { return }
+
+            selectedTab = tab
+            bridge.requestedTab = nil
         }
     }
 }
@@ -10621,12 +10671,6 @@ private struct ConsoleSystemButton {
     let action: ConsoleAction
 }
 
-private enum ConsoleSheet: String, Identifiable {
-    case settings, library
-
-    var id: String { rawValue }
-}
-
 struct ConsoleHomeView: View {
     let isExternal: Bool
 
@@ -10641,7 +10685,6 @@ struct ConsoleHomeView: View {
     @State private var launching = false
     @State private var navigationReady = false
     @State private var displayConnected = false
-    @State private var activeSheet: ConsoleSheet?
     @State private var toast: String?
     @State private var now = Date()
     @State private var batteryLevel: Float = -1
@@ -10708,11 +10751,6 @@ struct ConsoleHomeView: View {
         .onReceive(ticker) { _ in
             refreshStatus()
         }
-        .onReceive(ConsoleHomeBridge.shared.settingsRequests) { _ in
-            if !isExternal && !launching {
-                activeSheet = .settings
-            }
-        }
         .onAppear {
             UIDevice.current.isBatteryMonitoringEnabled = true
             refreshStatus()
@@ -10727,20 +10765,6 @@ struct ConsoleHomeView: View {
         .onDisappear {
             navigationReady = false
             ambience(false)
-        }
-        .sheet(item: $activeSheet) { sheet in
-            switch sheet {
-            case .settings:
-                SettingsView()
-                    .environmentObject(ryujinxController)
-                    .environmentObject(ThemeManager.shared)
-                    .withAppTheme()
-            case .library:
-                GamesListView()
-                    .environmentObject(ryujinxController)
-                    .environmentObject(ThemeManager.shared)
-                    .withAppTheme()
-            }
         }
     }
 
@@ -10763,7 +10787,7 @@ struct ConsoleHomeView: View {
     }
 
     private var navigationActive: Bool {
-        navigationReady && !launching && activeSheet == nil && (isExternal || !displayConnected)
+        navigationReady && !launching && (isExternal || !displayConnected)
     }
 
     private var clampedGameIndex: Int {
@@ -11200,13 +11224,12 @@ struct ConsoleHomeView: View {
                 showingGrid = true
             }
         case .library:
-            activeSheet = .library
+            ConsoleHomeBridge.shared.open(.games)
         case .settings:
+            ConsoleHomeBridge.shared.open(.settings)
+
             if isExternal {
-                ConsoleHomeBridge.shared.settingsRequests.send(())
                 showToast("Settings opened on the iPad screen")
-            } else {
-                activeSheet = .settings
             }
         }
     }
@@ -11370,7 +11393,7 @@ replace_once(
             case .started(game: let game, state: let state):""",
     """            case .stopped:
                 tabView
-                    .overlay { ConsoleHomeHost() }
+                    .overlay { ConsoleHomeHost(selectedTab: $selectedTab) }
             case .started(game: let game, state: let state):"""
 )
 replace_once(
@@ -11398,7 +11421,7 @@ add_experimental_toggle(
     "Replaces the library with a console-style home screen on the iPad and on the TV: a row of large game tiles, round system buttons, a clock, battery and controller status, and button hints. Use the D-pad or left stick, bumpers, A and B, or touch on the iPad. Settings and Library open from the home screen. Original design. Takes effect immediately.",
 )
 assert_contains("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", "struct ConsoleHomeView: View")
-assert_contains("src/MeloNX/MeloNX/UI/Main/ContentView.swift", ".overlay { ConsoleHomeHost() }")
+assert_contains("src/MeloNX/MeloNX/UI/Main/ContentView.swift", ".overlay { ConsoleHomeHost(selectedTab: $selectedTab) }")
 assert_contains("src/MeloNX/MeloNX/UI/Main/AirplayView.swift", "ConsoleHomeView(isExternal: true)")
 assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "DIAGNOSTICS: console home")
 
