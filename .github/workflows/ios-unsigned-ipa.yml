@@ -129,6 +129,7 @@ jobs:
           grep -q 'GraphicsConfig.FastGpuTime = !gameDynamicResolution;' source/src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs
           grep -q 'public void NormalizeVertexStrides(VulkanRenderer gd)' source/src/Ryujinx.Graphics.Vulkan/PipelineState.cs
           grep -q 'gd.ExtendedDynamicStateApi.CmdSetPrimitiveTopology(commandBuffer, _topology);' source/src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs
+          grep -q 'gd.ExtendedDynamicState3Api.CmdSetDepthClampEnable(commandBuffer, (_extraBits & PipelineState.DepthClampEnableBit) != 0);' source/src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs
           grep -q 'BackgroundCompilationScheduler.EndLoadingPhase();' source/src/Ryujinx.Graphics.Vulkan/Window.cs
           grep -q '_shaderQueue = new("Shader", 1, demandWorkerCount: 1, elevateLeadDemandWorker: false);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q '_pipelineQueue = new("Pipeline", 1, demandWorkerCount: PipelineDemandWorkerCount);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs

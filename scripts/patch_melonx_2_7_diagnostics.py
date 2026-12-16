@@ -10113,3 +10113,309 @@ add_experimental_toggle(
     "Experimental: sets the primitive type (strips, lists, fans) per draw, so the same shader drawn as triangle strips and triangle lists shares one pipeline instead of two. Fewer pipelines to compile. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs", "gd.ExtendedDynamicStateApi.CmdSetPrimitiveTopology(commandBuffer, _topology);")
+
+# Patch 90: Extended Dynamic State 2/3 (MELONX_DYNAMIC_STATE_EXTRA).
+# Depth bias enable (VK_EXT_extended_dynamic_state2) and depth clamp enable
+# (VK_EXT_extended_dynamic_state3) become per-draw state and leave the pipeline key. MoltenVK
+# 1.4 supports both (MVKDevice.mm) as Metal encoder state. The extensions are only enabled at
+# device creation when the toggle is on.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs",
+    """        internal static bool DisplayTimingEnabled { get; private set; }
+""",
+    """        internal static bool DisplayTimingEnabled { get; private set; }
+
+        /// <summary>
+        /// True when VK_EXT_extended_dynamic_state2 was enabled for dynamic depth bias enable.
+        /// </summary>
+        internal static bool DynamicState2Enabled { get; private set; }
+
+        /// <summary>
+        /// True when VK_EXT_extended_dynamic_state3 was enabled for dynamic depth clamp enable.
+        /// </summary>
+        internal static bool DynamicState3DepthClampEnabled { get; private set; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs",
+    """            pExtendedFeatures = &featuresExtendedDynamicState;
+
+            PhysicalDeviceVulkan11Features featuresVk11 = new()
+""",
+    """            pExtendedFeatures = &featuresExtendedDynamicState;
+
+            bool dynamicStateExtraRequested = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_DYNAMIC_STATE_EXTRA", false);
+            DynamicState2Enabled = dynamicStateExtraRequested && physicalDevice.IsDeviceExtensionPresent("VK_EXT_extended_dynamic_state2");
+            DynamicState3DepthClampEnabled = dynamicStateExtraRequested && physicalDevice.IsDeviceExtensionPresent("VK_EXT_extended_dynamic_state3");
+
+            PhysicalDeviceExtendedDynamicState2FeaturesEXT featuresExtendedDynamicState2;
+
+            if (DynamicState2Enabled)
+            {
+                featuresExtendedDynamicState2 = new PhysicalDeviceExtendedDynamicState2FeaturesEXT
+                {
+                    SType = StructureType.PhysicalDeviceExtendedDynamicState2FeaturesExt,
+                    PNext = pExtendedFeatures,
+                    ExtendedDynamicState2 = true,
+                };
+
+                pExtendedFeatures = &featuresExtendedDynamicState2;
+            }
+
+            PhysicalDeviceExtendedDynamicState3FeaturesEXT featuresExtendedDynamicState3;
+
+            if (DynamicState3DepthClampEnabled)
+            {
+                featuresExtendedDynamicState3 = new PhysicalDeviceExtendedDynamicState3FeaturesEXT
+                {
+                    SType = StructureType.PhysicalDeviceExtendedDynamicState3FeaturesExt,
+                    PNext = pExtendedFeatures,
+                    ExtendedDynamicState3DepthClampEnable = true,
+                };
+
+                pExtendedFeatures = &featuresExtendedDynamicState3;
+            }
+
+            PhysicalDeviceVulkan11Features featuresVk11 = new()
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanInitialization.cs",
+    """            // Frame pacing (experimental) needs present times.
+            DisplayTimingEnabled = false;
+""",
+    """            if (DynamicState2Enabled)
+            {
+                enabledExtensions = [.. enabledExtensions, "VK_EXT_extended_dynamic_state2"];
+            }
+
+            if (DynamicState3DepthClampEnabled)
+            {
+                enabledExtensions = [.. enabledExtensions, "VK_EXT_extended_dynamic_state3"];
+            }
+
+            Ryujinx.Common.Logging.Logger.Notice.Print(
+                Ryujinx.Common.Logging.LogClass.Gpu,
+                $"DIAGNOSTICS: extended dynamic state 2/3 requested={dynamicStateExtraRequested}, depth-bias-enable={DynamicState2Enabled}, depth-clamp-enable={DynamicState3DepthClampEnabled}.");
+
+            // Frame pacing (experimental) needs present times.
+            DisplayTimingEnabled = false;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """        internal bool DynamicTopology { get; private set; }
+""",
+    """        internal bool DynamicTopology { get; private set; }
+        internal ExtExtendedDynamicState2 ExtendedDynamicState2Api { get; private set; }
+        internal ExtExtendedDynamicState3 ExtendedDynamicState3Api { get; private set; }
+        internal bool DynamicDepthBiasEnable { get; private set; }
+        internal bool DynamicDepthClampEnable { get; private set; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """            bool dynamicTopologyRequested = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_DYNAMIC_TOPOLOGY", false);
+""",
+    """            if (VulkanInitialization.DynamicState2Enabled &&
+                Api.TryGetDeviceExtension(_instance.Instance, _device, out ExtExtendedDynamicState2 extendedDynamicState2Api))
+            {
+                ExtendedDynamicState2Api = extendedDynamicState2Api;
+                DynamicDepthBiasEnable = true;
+            }
+
+            if (VulkanInitialization.DynamicState3DepthClampEnabled &&
+                Api.TryGetDeviceExtension(_instance.Instance, _device, out ExtExtendedDynamicState3 extendedDynamicState3Api))
+            {
+                ExtendedDynamicState3Api = extendedDynamicState3Api;
+                DynamicDepthClampEnable = true;
+            }
+
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: dynamic depth bias enable={DynamicDepthBiasEnable}, dynamic depth clamp={DynamicDepthClampEnable}.");
+
+            bool dynamicTopologyRequested = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_DYNAMIC_TOPOLOGY", false);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineState.cs",
+    """        public void NormalizeTopologyClass()
+        {
+""",
+    """        public const ulong DepthClampEnableBit = 1UL << 54;
+        public const ulong DepthBiasEnableBit = 1UL << 57;
+
+        /// <summary>
+        /// Gets the Id6 bits of the extended dynamic state 2/3 fields that are dynamic on this device.
+        /// </summary>
+        public static ulong GetDynamicExtraMask(VulkanRenderer gd)
+        {
+            return (gd.DynamicDepthBiasEnable ? DepthBiasEnableBit : 0) | (gd.DynamicDepthClampEnable ? DepthClampEnableBit : 0);
+        }
+
+        public void NormalizeTopologyClass()
+        {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineState.cs",
+    """                if (gd.DynamicTopology)
+                {
+                    dynamicStates[dynamicStatesCount++] = DynamicState.PrimitiveTopologyExt;
+                }
+""",
+    """                if (gd.DynamicTopology)
+                {
+                    dynamicStates[dynamicStatesCount++] = DynamicState.PrimitiveTopologyExt;
+                }
+
+                if (gd.DynamicDepthBiasEnable)
+                {
+                    dynamicStates[dynamicStatesCount++] = DynamicState.DepthBiasEnableExt;
+                }
+
+                if (gd.DynamicDepthClampEnable)
+                {
+                    dynamicStates[dynamicStatesCount++] = DynamicState.DepthClampEnableExt;
+                }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineConverter.cs",
+    """            if (gd.DynamicTopology)
+            {
+                pipeline.NormalizeTopologyClass();
+            }
+
+            return pipeline;
+""",
+    """            if (gd.DynamicTopology)
+            {
+                pipeline.NormalizeTopologyClass();
+            }
+
+            pipeline.Internal.Id6 &= ~PipelineState.GetDynamicExtraMask(gd);
+
+            return pipeline;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """                    normalized.NormalizeTopologyClass();
+                    key = normalized.Internal;
+                }
+""",
+    """                    normalized.NormalizeTopologyClass();
+                    key = normalized.Internal;
+                }
+
+                key.Id6 &= ~PipelineState.GetDynamicExtraMask(_gd);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """        private PrimitiveTopology _topology;
+""",
+    """        private PrimitiveTopology _topology;
+        private ulong _extraBits;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """            Topology = 1 << 7,
+            All = Blend | DepthBias | Scissor | Stencil | Viewport | FeedbackLoop | FixedFunction | Topology,
+""",
+    """            Topology = 1 << 7,
+            Extra = 1 << 8,
+            All = Blend | DepthBias | Scissor | Stencil | Viewport | FeedbackLoop | FixedFunction | Topology | Extra,
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """        public void SetTopology(PrimitiveTopology topology)
+        {
+""",
+    """        /// <summary>
+        /// Takes the depth bias enable and depth clamp enable bits of a pipeline key (Id6).
+        /// </summary>
+        public void SetExtra(ulong id6)
+        {
+            ulong bits = id6 & (PipelineState.DepthBiasEnableBit | PipelineState.DepthClampEnableBit);
+
+            if (_extraBits == bits)
+            {
+                return;
+            }
+
+            _extraBits = bits;
+            _dirty |= DirtyFlags.Extra;
+        }
+
+        public void SetTopology(PrimitiveTopology topology)
+        {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """            if ((_dirty & DirtyFlags.Topology) == DirtyFlags.Topology && gd.DynamicTopology)
+            {
+                gd.ExtendedDynamicStateApi.CmdSetPrimitiveTopology(commandBuffer, _topology);
+            }
+""",
+    """            if ((_dirty & DirtyFlags.Topology) == DirtyFlags.Topology && gd.DynamicTopology)
+            {
+                gd.ExtendedDynamicStateApi.CmdSetPrimitiveTopology(commandBuffer, _topology);
+            }
+
+            if ((_dirty & DirtyFlags.Extra) == DirtyFlags.Extra)
+            {
+                if (gd.DynamicDepthBiasEnable)
+                {
+                    gd.ExtendedDynamicState2Api.CmdSetDepthBiasEnable(commandBuffer, (_extraBits & PipelineState.DepthBiasEnableBit) != 0);
+                }
+
+                if (gd.DynamicDepthClampEnable)
+                {
+                    gd.ExtendedDynamicState3Api.CmdSetDepthClampEnable(commandBuffer, (_extraBits & PipelineState.DepthClampEnableBit) != 0);
+                }
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """            if (Gd.DynamicTopology)
+            {
+                DynamicState.SetTopology(""",
+    """            if (Gd.DynamicDepthBiasEnable || Gd.DynamicDepthClampEnable)
+            {
+                DynamicState.SetExtra(_newState.Internal.Id6);
+            }
+
+            if (Gd.DynamicTopology)
+            {
+                DynamicState.SetTopology("""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """                if (Gd.DynamicTopology)
+                {
+                    // Restored with the rest of Id6 below.
+                    _newState.NormalizeTopologyClass();
+                }
+""",
+    """                if (Gd.DynamicTopology)
+                {
+                    // Restored with the rest of Id6 below.
+                    _newState.NormalizeTopologyClass();
+                }
+
+                _newState.Internal.Id6 &= ~PipelineState.GetDynamicExtraMask(Gd);
+"""
+)
+add_experimental_toggle(
+    "MELONX_DYNAMIC_STATE_EXTRA",
+    "experimentalDynamicStateExtra",
+    "Extended Dynamic State 2/3",
+    "slider.horizontal.3",
+    "Experimental: also sets depth bias on/off and depth clamp per draw, using two more Vulkan extensions that MoltenVK supports, so shadow and decal passes reuse pipelines instead of compiling extra copies. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs", "gd.ExtendedDynamicState3Api.CmdSetDepthClampEnable(commandBuffer, (_extraBits & PipelineState.DepthClampEnableBit) != 0);")
