@@ -12547,3 +12547,82 @@ add_experimental_toggle(
     "Experimental: after loading, background shader warm-up pauses whenever the game is waiting on a shader or pipeline, so the one it needs gets the CPU and the Metal compiler first. Aims to remove the 1-2 second freezes when new effects or areas appear. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "if (node == null && DemandFirstHoldsSpeculativeWork)")
+
+
+# Patch 98: Compression Safe List (MELONX_COMPRESSION_SAFE_LIST, default off).
+# Compressible Textures (patch 96) learns per game, so a format is only excluded after a session in
+# which the game reinterpreted it or wrote it from a shader, and that session can show one effect
+# wrong. Build 137-138 logs from AoC and BOTW found these reinterpretations: R8G8B8A8Unorm as
+# A2B10G10R10UnormPack32, R8G8B8A8Srgb as R32Sfloat, R16Sfloat as R8G8Unorm, B10G11R11UfloatPack32
+# as R8G8B8A8Unorm, R32Sfloat as R32Uint, and shader writes to R16G16Sfloat, R16Sfloat,
+# B10G11R11UfloatPack32 and R32Sfloat. With the toggle on, both sides of each of these are never
+# created compressible in any game, even before that game's own census has seen them.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureCompression.cs",
+    """        public static bool LearnedSafe(VkFormat format)
+        {
+            if (!IsCandidate(format))
+            {
+                return false;
+            }
+""",
+    """        public static readonly bool SafeListEnabled = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_COMPRESSION_SAFE_LIST", false);
+
+        // Formats AoC and BOTW were seen reinterpreting or writing from shaders, and the formats they were viewed as.
+        private static readonly HashSet<VkFormat> _knownUnsafe = new()
+        {
+            VkFormat.R8G8B8A8Unorm,
+            VkFormat.R8G8B8A8Srgb,
+            VkFormat.A2B10G10R10UnormPack32,
+            VkFormat.R16Sfloat,
+            VkFormat.R8G8Unorm,
+            VkFormat.R16G16Sfloat,
+            VkFormat.B10G11R11UfloatPack32,
+            VkFormat.R32Sfloat,
+            VkFormat.R32Uint,
+        };
+
+        private static readonly ConcurrentDictionary<VkFormat, byte> _safeListSkips = new();
+        private static int _safeListLogged;
+
+        private static bool OnSafeList(VkFormat format)
+        {
+            if (!SafeListEnabled)
+            {
+                return false;
+            }
+
+            if (Interlocked.Exchange(ref _safeListLogged, 1) == 0)
+            {
+                Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: compression safe list on; never compressed: {string.Join(", ", _knownUnsafe)}.");
+            }
+
+            return _knownUnsafe.Contains(format);
+        }
+
+        public static bool LearnedSafe(VkFormat format)
+        {
+            if (!IsCandidate(format))
+            {
+                return false;
+            }
+
+            if (OnSafeList(format))
+            {
+                if (CompressEnabled && _safeListSkips.TryAdd(format, 0))
+                {
+                    Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: compressible textures: {format} stays uncompressed (built-in safe list).");
+                }
+
+                return false;
+            }
+""",
+)
+add_experimental_toggle(
+    "MELONX_COMPRESSION_SAFE_LIST",
+    "experimentalCompressionSafeList",
+    "Compression Safe List",
+    "checklist",
+    "Experimental: for Compressible Textures. Texture formats that Age of Calamity and Breath of the Wild were seen using in another format or writing from shaders are never compressed in any game, even on a first session, so no effect looks wrong while the game is still learning. Less is compressed. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/TextureCompression.cs", "if (OnSafeList(format))")
