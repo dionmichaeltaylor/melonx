@@ -9717,3 +9717,29 @@ add_experimental_toggle(
     "Diagnostic: asks MoltenVK to time its shader work and writes it to the log when loading ends and every 30 seconds, split into SPIR-V to Metal conversion, Metal compile, cache loads and pipeline compile, plus render passes per frame. Small overhead. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/MoltenVK/MoltenVkProfiler.cs", "vkGetPerformanceStatisticsMVK(nint device, void* pPerf, nuint* pPerfSize)")
+
+# Patch 87: Game Dynamic Resolution (MELONX_GAME_DYNAMIC_RES).
+# Ryujinx divides the guest GPU timer by 256 so games never see slow frames. Games with their
+# own dynamic resolution (Age of Calamity, Breath of the Wild docked) then stay at their top
+# internal resolution even when the iPad cannot keep up. With the real timer they lower their
+# own render resolution under load, which costs far less image quality than dropped frames.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """            Ryujinx.Common.ThermalGuard.Configure();
+            AdaptiveResolution.Configure();
+""",
+    """            Ryujinx.Common.ThermalGuard.Configure();
+            bool gameDynamicResolution = Environment.GetEnvironmentVariable("MELONX_GAME_DYNAMIC_RES") == "1";
+            GraphicsConfig.FastGpuTime = !gameDynamicResolution;
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: game dynamic resolution={gameDynamicResolution} (guest GPU timer {(gameDynamicResolution ? "real-time, so games can lower their own resolution under load" : "divided by 256")}).");
+            AdaptiveResolution.Configure();
+"""
+)
+add_experimental_toggle(
+    "MELONX_GAME_DYNAMIC_RES",
+    "experimentalGameDynamicRes",
+    "Game Dynamic Resolution",
+    "arrow.up.and.down.square",
+    "Experimental: reports real GPU timing to the game, so games with built-in dynamic resolution, such as Age of Calamity, lower their own render resolution in heavy scenes instead of dropping frames. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "GraphicsConfig.FastGpuTime = !gameDynamicResolution;")
