@@ -13567,3 +13567,154 @@ replace_once(
 """,
 )
 assert_contains("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", "console home restored on the TV after a game")
+
+# Patch 107: finer texture path timing (part of the "Texture Path Timing" diagnostic, default off).
+# 3.0 texture lookup rewrite, step 1. The build 141 Age of Calamity log shows texture-commit at
+# 100-130 ms per second on the GPU thread, of which "pools" is 47-74 ms and slow lookups 34-44 ms,
+# but neither is broken down further. With Texture Path Timing on, the pools step is split into
+# finding the pools, the texture pool check and the sampler pool check, and the slow lookup into
+# the sampler lookup, the texture lookup, the shader specialization check and the host bind, so the
+# rewrite targets the part that costs the time. Diagnostic only: no behaviour change.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int BufferSupport = 17;
+        private const int CategoryCount = 18;
+""",
+    """        public const int BufferSupport = 17;
+        public const int PoolsGet = 18;
+        public const int PoolsTextureCheck = 19;
+        public const int PoolsSamplerCheck = 20;
+        public const int SlowSampler = 21;
+        public const int SlowTexture = 22;
+        public const int SlowSpecCheck = 23;
+        public const int SlowHostBind = 24;
+        private const int CategoryCount = 25;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public static long BeginDetail()
+        {
+            return DetailEnabled ? Stopwatch.GetTimestamp() : 0;
+        }
+""",
+    """        public static long BeginDetail()
+        {
+            return DetailEnabled ? Stopwatch.GetTimestamp() : 0;
+        }
+
+        /// <summary>
+        /// Ends one texture-path step and starts the next (Texture Path Timing only).
+        /// </summary>
+        public static long StepDetail(int category, long start)
+        {
+            if (start == 0)
+            {
+                return 0;
+            }
+
+            long now = Stopwatch.GetTimestamp();
+
+            _ticks[category] += now - start;
+            _counts[category]++;
+
+            return now;
+        }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """                report += $" Texture path timing (ms per second): slow-lookups={slowLookup:F1}, fast-path-sync={fastSync:F1}, handle-reads-and-checks={Math.Max(0, bindings - slowLookup - fastSync):F1}.";
+""",
+    """                report += $" Texture path timing (ms per second): slow-lookups={slowLookup:F1}, fast-path-sync={fastSync:F1}, handle-reads-and-checks={Math.Max(0, bindings - slowLookup - fastSync):F1}.";
+                report += $" Texture pools split (ms per second): get-pools={Ms(PoolsGet):F1}, texture-pool-check={Ms(PoolsTextureCheck):F1}, sampler-pool-check={Ms(PoolsSamplerCheck):F1}; slow-lookup split: sampler={Ms(SlowSampler):F1}, texture={Ms(SlowTexture):F1}, spec-check={Ms(SlowSpecCheck):F1}, host-bind={Ms(SlowHostBind):F1}.";
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """            long profilePools = _isCompute ? 0 : GpuThreadProfiler.Begin();
+
+            (TexturePool texturePool, SamplerPool samplerPool) = GetPools();
+""",
+    """            long profilePools = _isCompute ? 0 : GpuThreadProfiler.Begin();
+            long detailPools = _isCompute ? 0 : GpuThreadProfiler.BeginDetail();
+
+            (TexturePool texturePool, SamplerPool samplerPool) = GetPools();
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """            bool poolModified = false;
+
+            if (texturePool != null)
+            {
+                int texturePoolSequence = texturePool.CheckModified();
+""",
+    """            bool poolModified = false;
+
+            detailPools = GpuThreadProfiler.StepDetail(GpuThreadProfiler.PoolsGet, detailPools);
+
+            if (texturePool != null)
+            {
+                int texturePoolSequence = texturePool.CheckModified();
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """            if (samplerPool != null)
+            {
+                int samplerPoolSequence = samplerPool.CheckModified();
+""",
+    """            detailPools = GpuThreadProfiler.StepDetail(GpuThreadProfiler.PoolsTextureCheck, detailPools);
+
+            if (samplerPool != null)
+            {
+                int samplerPoolSequence = samplerPool.CheckModified();
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """            GpuThreadProfiler.End(GpuThreadProfiler.TexturePools, profilePools);
+""",
+    """            GpuThreadProfiler.StepDetail(GpuThreadProfiler.PoolsSamplerCheck, detailPools);
+            GpuThreadProfiler.End(GpuThreadProfiler.TexturePools, profilePools);
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """                Sampler sampler = samplerPool?.Get(samplerId);
+
+                ref readonly TextureDescriptor descriptor = ref texturePool.GetForBinding(textureId, sampler?.IsSrgb ?? true, out Texture texture);
+
+                specStateMatches &= specState.MatchesTexture(stage, index, descriptor);
+""",
+    """                Sampler sampler = samplerPool?.Get(samplerId);
+
+                long slowStep = GpuThreadProfiler.StepDetail(GpuThreadProfiler.SlowSampler, profileSlowLookup);
+
+                ref readonly TextureDescriptor descriptor = ref texturePool.GetForBinding(textureId, sampler?.IsSrgb ?? true, out Texture texture);
+
+                slowStep = GpuThreadProfiler.StepDetail(GpuThreadProfiler.SlowTexture, slowStep);
+
+                specStateMatches &= specState.MatchesTexture(stage, index, descriptor);
+
+                slowStep = GpuThreadProfiler.StepDetail(GpuThreadProfiler.SlowSpecCheck, slowStep);
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs",
+    """                GpuThreadProfiler.End(GpuThreadProfiler.TextureSlowLookup, profileSlowLookup);
+            }
+
+            return specStateMatches;
+        }
+""",
+    """                GpuThreadProfiler.StepDetail(GpuThreadProfiler.SlowHostBind, slowStep);
+                GpuThreadProfiler.End(GpuThreadProfiler.TextureSlowLookup, profileSlowLookup);
+            }
+
+            return specStateMatches;
+        }
+""",
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs", "GpuThreadProfiler.StepDetail(GpuThreadProfiler.SlowHostBind, slowStep);")
