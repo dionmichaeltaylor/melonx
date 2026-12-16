@@ -42,6 +42,21 @@ jobs:
           git -C MoltenVK checkout --quiet "${{ inputs.moltenvk_ref || 'v1.4.0' }}"
           git -C MoltenVK log -1 --format='MoltenVK %H %ad %s' --date=short
 
+      - name: Raise deployment targets for Xcode 27
+        run: |
+          set -euo pipefail
+          # MoltenVK 1.4.0 targets iOS/tvOS 13 and macOS 10.15; Xcode 27 builds iOS 15+ and macOS 12+ only.
+          # MeloNX itself targets iOS 15, so this does not narrow which devices can run it.
+          find MoltenVK -name project.pbxproj -not -path "*/External/*" -print0 | xargs -0 sed -i '' -E \
+            -e 's/(IPHONEOS_DEPLOYMENT_TARGET = )13\.0;/\115.0;/' \
+            -e 's/(TVOS_DEPLOYMENT_TARGET = )13\.0;/\115.0;/' \
+            -e 's/(MACOSX_DEPLOYMENT_TARGET = )10\.15;/\112.0;/'
+          if grep -rnE "(IPHONEOS|TVOS)_DEPLOYMENT_TARGET = 13\.0;|MACOSX_DEPLOYMENT_TARGET = 10\.15;" --include=project.pbxproj MoltenVK; then
+            echo "Some deployment targets were not raised." >&2
+            exit 1
+          fi
+          grep -rhoE "(IPHONEOS|TVOS|MACOSX)_DEPLOYMENT_TARGET = [0-9.]+" --include=project.pbxproj MoltenVK | sort | uniq -c
+
       - name: Apply MeloNX MoltenVK patches
         run: |
           set -euo pipefail
