@@ -10537,3 +10537,867 @@ add_experimental_toggle(
     "Experimental: when the emulator sends GPU work early to cut waiting, it now waits for the current render pass to finish (at most 8 ms) instead of splitting it. On the iPad GPU each split writes every screen buffer out to memory and reads it back. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineBase.cs", "private bool ShouldDeferDrawFlush()")
+
+
+# Patch 93: Console Home (toggle "Console Home", default off).
+# A console-style home screen for the iPad and for the TV (external display): a top bar with
+# the player badge, clock, battery and connected controller; a row of large game tiles with the
+# selected title above it and an animated highlight; a row of round system buttons (All Games,
+# Library, Settings); and button hints along the bottom. The layout, colours and moving light
+# background are original (drawn in code, no bundled or third-party art). Controller input uses
+# MeloNX's .menuNavigation (D-pad, left stick, bumpers, A, B); touch works on the iPad (tap a
+# tile to select it, tap again to start). On the iPad the home screen covers the tab view, and
+# Library and Settings open as sheets. On the TV the Settings button opens Settings on the iPad.
+# While a TV is connected only the TV copy takes controller input. With the toggle off neither
+# copy is created, so the library, tab bar and AirPlay views behave exactly as before. Sound
+# hooks (sound/ambience) are empty here; patch 94 fills them in behind its own toggle.
+(ROOT / "src/MeloNX/MeloNX/UI/Main/Console").mkdir(parents=True, exist_ok=True)
+(ROOT / "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift").write_text(r"""//
+//  ConsoleHomeView.swift
+//  MeloNX
+//
+//  Console-style home screen (experimental "Console Home" setting). Original layout and
+//  artwork, drawn in code.
+//
+
+import SwiftUI
+import UIKit
+import Combine
+
+enum ConsoleCue {
+    case move, select, back, launch, denied
+}
+
+/// Lets the TV copy of the home screen ask the iPad copy to open a sheet.
+final class ConsoleHomeBridge {
+    static let shared = ConsoleHomeBridge()
+
+    let settingsRequests = PassthroughSubject<Void, Never>()
+}
+
+enum ConsolePalette {
+    static let backgroundTop = Color(red: 0.075, green: 0.085, blue: 0.13)
+    static let backgroundBottom = Color(red: 0.02, green: 0.022, blue: 0.04)
+    static let highlight = Color(red: 0.32, green: 0.86, blue: 0.96)
+    static let warm = Color(red: 0.98, green: 0.47, blue: 0.36)
+    static let violet = Color(red: 0.55, green: 0.42, blue: 0.98)
+    static let green = Color(red: 0.52, green: 0.84, blue: 0.46)
+}
+
+private enum ConsoleClock {
+    static let formatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return formatter
+    }()
+}
+
+/// Shown over the tab view on the iPad when the "Console Home" setting is on.
+struct ConsoleHomeHost: View {
+    @ObservedObject private var settings = NativeSettingsManager.shared
+
+    init() {}
+
+    var body: some View {
+        if (settings.experimentalConsoleHome(false).value as Bool) {
+            ConsoleHomeView(isExternal: false)
+        }
+    }
+}
+
+private enum ConsoleFocus {
+    case games, buttons
+}
+
+private enum ConsoleAction {
+    case allGames, library, settings
+}
+
+private struct ConsoleSystemButton {
+    let title: String
+    let symbol: String
+    let tint: Color
+    let action: ConsoleAction
+}
+
+private enum ConsoleSheet: String, Identifiable {
+    case settings, library
+
+    var id: String { rawValue }
+}
+
+struct ConsoleHomeView: View {
+    let isExternal: Bool
+
+    @EnvironmentObject var ryujinxController: RyujinxController
+    @ObservedObject private var controllerManager = ControllerManager.shared
+
+    @State private var focus: ConsoleFocus = .games
+    @State private var gameIndex: Int = 0
+    @State private var buttonIndex: Int = 0
+    @State private var gridIndex: Int = 0
+    @State private var showingGrid = false
+    @State private var launching = false
+    @State private var navigationReady = false
+    @State private var displayConnected = false
+    @State private var activeSheet: ConsoleSheet?
+    @State private var toast: String?
+    @State private var now = Date()
+    @State private var batteryLevel: Float = -1
+    @State private var charging = false
+
+    private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    init(isExternal: Bool) {
+        self.isExternal = isExternal
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let size = proxy.size
+            let scale = uiScale(size)
+
+            ZStack {
+                VStack(spacing: 0) {
+                    topBar(size: size, scale: scale)
+
+                    if showingGrid {
+                        gridView(size: size, scale: scale)
+                    } else {
+                        Spacer(minLength: 0)
+
+                        carousel(size: size, scale: scale)
+
+                        Spacer(minLength: 0)
+
+                        systemButtons(scale: scale)
+                    }
+
+                    footer(size: size, scale: scale)
+                }
+
+                if let toast {
+                    VStack {
+                        Spacer()
+
+                        Text(toast)
+                            .font(.system(size: 16 * scale, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 22 * scale)
+                            .padding(.vertical, 12 * scale)
+                            .background(Capsule().fill(Color.black.opacity(0.75)))
+                            .padding(.bottom, 90 * scale)
+                    }
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .background(ConsoleAmbientBackground())
+        .overlay(
+            Color.black
+                .opacity(launching ? 1 : 0)
+                .animation(.easeIn(duration: 0.4), value: launching)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        )
+        .menuNavigation(isActive: navigationActive) { event in
+            navigate(event)
+        }
+        .onReceive(ticker) { _ in
+            refreshStatus()
+        }
+        .onReceive(ConsoleHomeBridge.shared.settingsRequests) { _ in
+            if !isExternal && !launching {
+                activeSheet = .settings
+            }
+        }
+        .onAppear {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            refreshStatus()
+            ambience(true)
+            NSLog("%@", "DIAGNOSTICS: console home shown on \(isExternal ? "TV" : "iPad"), \(ryujinxController.games.count) games.")
+
+            // Register for controller input after the library underneath, so this view gets it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                navigationReady = true
+            }
+        }
+        .onDisappear {
+            navigationReady = false
+            ambience(false)
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .settings:
+                SettingsView()
+                    .environmentObject(ryujinxController)
+                    .environmentObject(ThemeManager.shared)
+                    .withAppTheme()
+            case .library:
+                GamesListView()
+                    .environmentObject(ryujinxController)
+                    .environmentObject(ThemeManager.shared)
+                    .withAppTheme()
+            }
+        }
+    }
+
+    // MARK: Layout
+
+    private func uiScale(_ size: CGSize) -> CGFloat {
+        max(0.8, min(1.8, min(size.width, size.height) / 720))
+    }
+
+    private func sidePadding(_ size: CGSize) -> CGFloat {
+        max(24, size.width * 0.06)
+    }
+
+    private var hasController: Bool {
+        controllerManager.allControllers.contains { $0 is NativeController }
+    }
+
+    private var showHints: Bool {
+        isExternal || hasController
+    }
+
+    private var navigationActive: Bool {
+        navigationReady && !launching && activeSheet == nil && (isExternal || !displayConnected)
+    }
+
+    private var clampedGameIndex: Int {
+        max(0, min(gameIndex, ryujinxController.games.count - 1))
+    }
+
+    private var clampedGridIndex: Int {
+        max(0, min(gridIndex, ryujinxController.games.count - 1))
+    }
+
+    private var systemButtonList: [ConsoleSystemButton] {
+        var list = [ConsoleSystemButton(title: "All Games", symbol: "square.grid.3x3.fill", tint: ConsolePalette.highlight, action: .allGames)]
+
+        if !isExternal {
+            list.append(ConsoleSystemButton(title: "Library", symbol: "folder.fill", tint: ConsolePalette.green, action: .library))
+        }
+
+        list.append(ConsoleSystemButton(title: "Settings", symbol: "gearshape.fill", tint: Color.white, action: .settings))
+
+        return list
+    }
+
+    private var clampedButtonIndex: Int {
+        max(0, min(buttonIndex, systemButtonList.count - 1))
+    }
+
+    private func topBar(size: CGSize, scale: CGFloat) -> some View {
+        HStack(spacing: 14 * scale) {
+            ZStack {
+                Circle()
+                    .fill(LinearGradient(colors: [ConsolePalette.highlight, ConsolePalette.violet], startPoint: .topLeading, endPoint: .bottomTrailing))
+
+                Image(systemName: "person.fill")
+                    .font(.system(size: 20 * scale, weight: .bold))
+                    .foregroundColor(.white)
+            }
+            .frame(width: 44 * scale, height: 44 * scale)
+
+            Text("MeloNX")
+                .font(.system(size: 18 * scale, weight: .semibold, design: .rounded))
+                .foregroundColor(.white.opacity(0.85))
+
+            Spacer(minLength: 0)
+
+            if hasController {
+                Image(systemName: "gamecontroller.fill")
+                    .font(.system(size: 18 * scale, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.8))
+            }
+
+            if isExternal || displayConnected {
+                Image(systemName: "tv")
+                    .font(.system(size: 18 * scale, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.8))
+            }
+
+            Text(ConsoleClock.formatter.string(from: now))
+                .font(.system(size: 18 * scale, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundColor(.white)
+
+            if batteryLevel >= 0 {
+                HStack(spacing: 4 * scale) {
+                    Text("\(Int((batteryLevel * 100).rounded()))%")
+                        .font(.system(size: 15 * scale, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.85))
+
+                    Image(systemName: batterySymbol)
+                        .font(.system(size: 18 * scale, weight: .regular))
+                        .foregroundColor(batteryLevel < 0.2 && !charging ? ConsolePalette.warm : .white.opacity(0.85))
+                }
+            }
+        }
+        .padding(.horizontal, sidePadding(size))
+        .padding(.top, 18 * scale)
+        .padding(.bottom, 8 * scale)
+    }
+
+    private var batterySymbol: String {
+        if charging {
+            return "battery.100.bolt"
+        }
+
+        switch batteryLevel {
+        case 0.88...:
+            return "battery.100"
+        case 0.62..<0.88:
+            return "battery.75"
+        case 0.37..<0.62:
+            return "battery.50"
+        case 0.12..<0.37:
+            return "battery.25"
+        default:
+            return "battery.0"
+        }
+    }
+
+    private func carousel(size: CGSize, scale: CGFloat) -> some View {
+        let games = ryujinxController.games
+        let portrait = size.width < size.height
+        let tile = min(size.height * (portrait ? 0.24 : 0.34), size.width * (portrait ? 0.42 : 0.24))
+        let selected = clampedGameIndex
+        let title = games.isEmpty ? (isExternal ? "No games yet" : "No games yet. Add some from Library.") : games[selected].titleName
+
+        return VStack(alignment: .leading, spacing: tile * 0.06) {
+            Text(title)
+                .font(.system(size: max(20, tile * 0.12), weight: .semibold, design: .rounded))
+                .foregroundColor(.white.opacity(focus == .games ? 1 : 0.55))
+                .lineLimit(1)
+                .padding(.leading, sidePadding(size))
+                .padding(.trailing, sidePadding(size))
+                .animation(.easeOut(duration: 0.15), value: selected)
+
+            ScrollViewReader { scroll in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: tile * 0.1) {
+                        ForEach(Array(games.enumerated()), id: \.offset) { offset, game in
+                            ConsoleGameTile(
+                                game: game,
+                                size: tile,
+                                isSelected: offset == selected,
+                                isFocused: focus == .games,
+                                isLaunching: launching && offset == selected
+                            )
+                            .id(offset)
+                            .onTapGesture {
+                                tapGame(offset)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, sidePadding(size))
+                    .padding(.vertical, tile * 0.12)
+                }
+                .onChange(of: gameIndex) { value in
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        scroll.scrollTo(value, anchor: .center)
+                    }
+                }
+            }
+            .frame(height: tile * 1.3)
+        }
+    }
+
+    private func systemButtons(scale: CGFloat) -> some View {
+        let buttons = systemButtonList
+        let selectedButton = clampedButtonIndex
+
+        return HStack(spacing: 30 * scale) {
+            ForEach(Array(buttons.enumerated()), id: \.offset) { offset, button in
+                let selected = focus == .buttons && offset == selectedButton
+
+                VStack(spacing: 8 * scale) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.white.opacity(selected ? 0.22 : 0.1))
+
+                        Circle()
+                            .stroke(ConsolePalette.highlight, lineWidth: 3 * scale)
+                            .padding(-5 * scale)
+                            .opacity(selected ? 1 : 0)
+
+                        Image(systemName: button.symbol)
+                            .font(.system(size: 24 * scale, weight: .semibold))
+                            .foregroundColor(button.tint)
+                    }
+                    .frame(width: 64 * scale, height: 64 * scale)
+                    .scaleEffect(selected ? 1.1 : 1)
+
+                    Text(button.title)
+                        .font(.system(size: 13 * scale, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(selected ? 1 : 0.6))
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    focus = .buttons
+                    buttonIndex = offset
+                    activate(button.action)
+                }
+                .animation(.spring(response: 0.25, dampingFraction: 0.75), value: selected)
+            }
+        }
+        .padding(.bottom, 20 * scale)
+    }
+
+    private func gridColumns(_ size: CGSize) -> Int {
+        if isExternal {
+            return 6
+        }
+
+        return size.width < size.height ? 3 : 5
+    }
+
+    private func gridView(size: CGSize, scale: CGFloat) -> some View {
+        let games = ryujinxController.games
+        let columns = gridColumns(size)
+        let side = sidePadding(size)
+        let spacing = 22 * scale
+        let tile = max(60, (size.width - side * 2 - spacing * CGFloat(columns - 1)) / CGFloat(columns))
+        let selected = clampedGridIndex
+
+        return VStack(alignment: .leading, spacing: 10 * scale) {
+            HStack(spacing: 12 * scale) {
+                Button {
+                    closeGrid()
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 20 * scale, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 40 * scale, height: 40 * scale)
+                        .background(Circle().fill(Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+
+                Text("All Games")
+                    .font(.system(size: 24 * scale, weight: .bold, design: .rounded))
+                    .foregroundColor(.white)
+
+                Spacer(minLength: 0)
+
+                Text("\(games.count) titles")
+                    .font(.system(size: 15 * scale, weight: .medium, design: .rounded))
+                    .foregroundColor(.white.opacity(0.6))
+            }
+            .padding(.horizontal, side)
+
+            ScrollViewReader { scroll in
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(tile), spacing: spacing), count: columns), spacing: spacing * 1.2) {
+                        ForEach(Array(games.enumerated()), id: \.offset) { offset, game in
+                            VStack(spacing: 8 * scale) {
+                                ConsoleGameTile(
+                                    game: game,
+                                    size: tile,
+                                    isSelected: offset == selected,
+                                    isFocused: true,
+                                    isLaunching: launching && offset == selected
+                                )
+
+                                Text(game.titleName)
+                                    .font(.system(size: 13 * scale, weight: .medium, design: .rounded))
+                                    .foregroundColor(.white.opacity(offset == selected ? 1 : 0.6))
+                                    .lineLimit(1)
+                                    .frame(width: tile)
+                            }
+                            .id(offset)
+                            .onTapGesture {
+                                tapGrid(offset)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, side)
+                    .padding(.vertical, 16 * scale)
+                }
+                .onChange(of: gridIndex) { value in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        scroll.scrollTo(value, anchor: .center)
+                    }
+                }
+            }
+        }
+        .transition(.opacity)
+    }
+
+    private func footer(size: CGSize, scale: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 1)
+
+            HStack(spacing: 22 * scale) {
+                Image(systemName: isExternal ? "tv" : "ipad.landscape")
+                    .font(.system(size: 15 * scale, weight: .medium))
+                    .foregroundColor(.white.opacity(0.45))
+
+                Spacer(minLength: 0)
+
+                if showHints {
+                    hint("✚", "Choose", scale: scale)
+
+                    if showingGrid {
+                        hint("B", "Home", scale: scale)
+                    }
+
+                    hint("A", focus == .buttons && !showingGrid ? "Open" : "Start", scale: scale)
+                }
+            }
+            .padding(.horizontal, sidePadding(size))
+            .padding(.vertical, 14 * scale)
+        }
+    }
+
+    private func hint(_ glyph: String, _ label: String, scale: CGFloat) -> some View {
+        HStack(spacing: 7 * scale) {
+            Text(glyph)
+                .font(.system(size: 12 * scale, weight: .heavy, design: .rounded))
+                .foregroundColor(.black)
+                .frame(width: 24 * scale, height: 24 * scale)
+                .background(Circle().fill(Color.white.opacity(0.92)))
+
+            Text(label)
+                .font(.system(size: 14 * scale, weight: .medium, design: .rounded))
+                .foregroundColor(.white.opacity(0.8))
+        }
+    }
+
+    // MARK: Input
+
+    private func navigate(_ event: MenuNavigation) {
+        guard !launching else { return }
+
+        let count = ryujinxController.games.count
+
+        if showingGrid {
+            navigateGrid(event, count: count)
+            return
+        }
+
+        switch focus {
+        case .games:
+            switch event {
+            case .left:
+                moveGame(by: -1, count: count)
+            case .right:
+                moveGame(by: 1, count: count)
+            case .down:
+                focus = .buttons
+                sound(.move)
+            case .up, .cancel:
+                break
+            case .confirm:
+                if count > 0 {
+                    launch(at: clampedGameIndex)
+                } else {
+                    sound(.denied)
+                }
+            }
+        case .buttons:
+            let buttons = systemButtonList
+
+            switch event {
+            case .left:
+                if clampedButtonIndex > 0 {
+                    buttonIndex = clampedButtonIndex - 1
+                    sound(.move)
+                }
+            case .right:
+                if clampedButtonIndex < buttons.count - 1 {
+                    buttonIndex = clampedButtonIndex + 1
+                    sound(.move)
+                }
+            case .up, .cancel:
+                focus = .games
+                sound(event == .cancel ? .back : .move)
+            case .down:
+                break
+            case .confirm:
+                activate(buttons[clampedButtonIndex].action)
+            }
+        }
+    }
+
+    private func navigateGrid(_ event: MenuNavigation, count: Int) {
+        let columns = max(1, gridColumns(UIScreen.main.bounds.size))
+        let current = clampedGridIndex
+
+        switch event {
+        case .left:
+            moveGrid(to: current - 1, count: count)
+        case .right:
+            moveGrid(to: current + 1, count: count)
+        case .up:
+            moveGrid(to: current - columns, count: count)
+        case .down:
+            moveGrid(to: current + columns, count: count)
+        case .cancel:
+            closeGrid()
+        case .confirm:
+            if count > 0 {
+                launch(at: current)
+            } else {
+                sound(.denied)
+            }
+        }
+    }
+
+    private func moveGame(by delta: Int, count: Int) {
+        guard count > 0 else { return }
+
+        let target = max(0, min(count - 1, clampedGameIndex + delta))
+
+        if target != clampedGameIndex {
+            gameIndex = target
+            sound(.move)
+        }
+    }
+
+    private func moveGrid(to target: Int, count: Int) {
+        guard count > 0, target >= 0, target < count, target != clampedGridIndex else { return }
+
+        gridIndex = target
+        sound(.move)
+    }
+
+    private func tapGame(_ offset: Int) {
+        guard !launching else { return }
+
+        if focus == .games && offset == clampedGameIndex {
+            launch(at: offset)
+        } else {
+            focus = .games
+            gameIndex = offset
+            sound(.move)
+        }
+    }
+
+    private func tapGrid(_ offset: Int) {
+        guard !launching else { return }
+
+        if offset == clampedGridIndex {
+            launch(at: offset)
+        } else {
+            gridIndex = offset
+            sound(.move)
+        }
+    }
+
+    private func activate(_ action: ConsoleAction) {
+        sound(.select)
+
+        switch action {
+        case .allGames:
+            gridIndex = clampedGameIndex
+            withAnimation(.easeOut(duration: 0.2)) {
+                showingGrid = true
+            }
+        case .library:
+            activeSheet = .library
+        case .settings:
+            if isExternal {
+                ConsoleHomeBridge.shared.settingsRequests.send(())
+                showToast("Settings opened on the iPad screen")
+            } else {
+                activeSheet = .settings
+            }
+        }
+    }
+
+    private func closeGrid() {
+        gameIndex = clampedGridIndex
+        focus = .games
+        sound(.back)
+        withAnimation(.easeOut(duration: 0.2)) {
+            showingGrid = false
+        }
+    }
+
+    private func launch(at index: Int) {
+        let games = ryujinxController.games
+
+        guard !launching, index >= 0, index < games.count else { return }
+
+        let game = games[index]
+
+        launching = true
+        sound(.launch)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            ambience(false)
+            ryujinxController.startGame(game)
+
+            // If the game did not start (one is already running), give the screen back.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                launching = false
+            }
+        }
+    }
+
+    private func showToast(_ message: String) {
+        withAnimation(.easeOut(duration: 0.2)) {
+            toast = message
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+            if toast == message {
+                withAnimation(.easeOut(duration: 0.3)) {
+                    toast = nil
+                }
+            }
+        }
+    }
+
+    private func refreshStatus() {
+        now = Date()
+        displayConnected = Air.shared.connected
+        batteryLevel = UIDevice.current.batteryLevel
+
+        let state = UIDevice.current.batteryState
+        charging = state == .charging || state == .full
+    }
+
+    // MARK: Sound hooks (patch 94)
+
+    private func sound(_ cue: ConsoleCue) {
+    }
+
+    private func ambience(_ on: Bool) {
+    }
+}
+
+private struct ConsoleGameTile: View {
+    let game: GameInfo
+    let size: CGFloat
+    let isSelected: Bool
+    let isFocused: Bool
+    let isLaunching: Bool
+
+    @State private var pulse = false
+
+    var body: some View {
+        let corner = size * 0.07
+        let ring = max(3, size * 0.022)
+
+        ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(Color.white.opacity(0.07))
+
+            if let icon = game.icon {
+                Image(uiImage: icon)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Image(systemName: "gamecontroller.fill")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .padding(size * 0.28)
+                    .foregroundColor(.white.opacity(0.5))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: corner + ring * 2, style: .continuous)
+                .stroke(ConsolePalette.highlight.opacity(pulse ? 1 : 0.5), lineWidth: ring)
+                .padding(-ring * 2)
+                .opacity(isSelected && isFocused ? 1 : 0)
+        )
+        .shadow(color: Color.black.opacity(isSelected ? 0.55 : 0.25), radius: isSelected ? size * 0.08 : size * 0.03, x: 0, y: size * 0.03)
+        .scaleEffect(isLaunching ? 1.16 : (isSelected ? 1.07 : 0.93))
+        .opacity(isSelected ? 1 : 0.8)
+        .animation(.spring(response: 0.28, dampingFraction: 0.78), value: isSelected)
+        .animation(.easeIn(duration: 0.4), value: isLaunching)
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                pulse = true
+            }
+        }
+    }
+}
+
+/// Slowly drifting coloured light over a dark gradient, drawn at up to 30 fps while visible.
+private struct ConsoleAmbientBackground: View {
+    private struct Glow {
+        let speed: Double
+        let radius: CGFloat
+        let strength: Double
+        let color: Color
+    }
+
+    private let glows: [Glow] = [
+        Glow(speed: 0.045, radius: 0.55, strength: 0.22, color: ConsolePalette.highlight),
+        Glow(speed: 0.032, radius: 0.48, strength: 0.18, color: ConsolePalette.violet),
+        Glow(speed: 0.027, radius: 0.40, strength: 0.10, color: ConsolePalette.warm),
+    ]
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { timeline in
+            Canvas { context, size in
+                let time = timeline.date.timeIntervalSinceReferenceDate
+                let bounds = CGRect(origin: .zero, size: size)
+                let background = Gradient(colors: [ConsolePalette.backgroundTop, ConsolePalette.backgroundBottom])
+
+                context.fill(Path(bounds), with: .linearGradient(background, startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
+
+                for (index, glow) in glows.enumerated() {
+                    let phase = time * glow.speed * 2 * Double.pi + Double(index) * 1.9
+                    let x = size.width * CGFloat(0.5 + 0.38 * sin(phase))
+                    let y = size.height * CGFloat(0.5 + 0.3 * cos(phase * 0.8))
+                    let radius = max(size.width, size.height) * glow.radius
+                    let rect = CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
+                    let shade = Gradient(colors: [glow.color.opacity(glow.strength), glow.color.opacity(0)])
+
+                    context.fill(Path(ellipseIn: rect), with: .radialGradient(shade, center: CGPoint(x: x, y: y), startRadius: 0, endRadius: radius))
+                }
+            }
+        }
+        .ignoresSafeArea()
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/ContentView.swift",
+    """            case .stopped:
+                tabView
+            case .started(game: let game, state: let state):""",
+    """            case .stopped:
+                tabView
+                    .overlay { ConsoleHomeHost() }
+            case .started(game: let game, state: let state):"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/AirplayView.swift",
+    """            if (nativeSettingsManager.tvLibraryMode(false).value as Bool) {
+                TVLibraryView()""",
+    """            if (nativeSettingsManager.experimentalConsoleHome(false).value as Bool) {
+                ConsoleHomeView(isExternal: true)
+            } else if (nativeSettingsManager.tvLibraryMode(false).value as Bool) {
+                TVLibraryView()"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        NSLog("%@", "DIAGNOSTICS: TV library sounds \\((nativeSettingsManager.tvLibrarySounds(false).value as Bool) ? "on" : "off").")
+""",
+    """        NSLog("%@", "DIAGNOSTICS: TV library sounds \\((nativeSettingsManager.tvLibrarySounds(false).value as Bool) ? "on" : "off").")
+        NSLog("%@", "DIAGNOSTICS: console home \\((nativeSettingsManager.experimentalConsoleHome(false).value as Bool) ? "on" : "off").")
+"""
+)
+add_experimental_toggle(
+    "MELONX_CONSOLE_HOME",
+    "experimentalConsoleHome",
+    "Console Home",
+    "square.grid.2x2",
+    "Replaces the library with a console-style home screen on the iPad and on the TV: a row of large game tiles, round system buttons, a clock, battery and controller status, and button hints. Use the D-pad or left stick, bumpers, A and B, or touch on the iPad. Settings and Library open from the home screen. Original design. Takes effect immediately.",
+)
+assert_contains("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", "struct ConsoleHomeView: View")
+assert_contains("src/MeloNX/MeloNX/UI/Main/ContentView.swift", ".overlay { ConsoleHomeHost() }")
+assert_contains("src/MeloNX/MeloNX/UI/Main/AirplayView.swift", "ConsoleHomeView(isExternal: true)")
+assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "DIAGNOSTICS: console home")
