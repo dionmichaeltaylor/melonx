@@ -9743,3 +9743,154 @@ add_experimental_toggle(
     "Experimental: reports real GPU timing to the game, so games with built-in dynamic resolution, such as Age of Calamity, lower their own render resolution in heavy scenes instead of dropping frames. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "GraphicsConfig.FastGpuTime = !gameDynamicResolution;")
+
+# Patch 88: Vertex Stride Normalization (MELONX_VERTEX_STRIDE_NORMALIZE).
+# Vertex buffer strides are already dynamic state (VK_EXT_extended_dynamic_state), and MoltenVK
+# ignores the pipeline's static stride when it is dynamic (MVKPipeline.mm, v1.4.0). They were
+# still part of the pipeline key, so the same shader with a different vertex layout stride built
+# a new pipeline. Strides are cleared from the key unless the Metal attribute-format fix-up in
+# UpdateVertexAttributeDescriptions depends on them.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """        internal bool TileClearLoadOp { get; private set; }
+""",
+    """        internal bool TileClearLoadOp { get; private set; }
+        internal bool VertexStrideNormalize { get; private set; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """            MoltenVK.MoltenVkProfiler.Initialize(_device);
+""",
+    """            MoltenVK.MoltenVkProfiler.Initialize(_device);
+            VertexStrideNormalize = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_VERTEX_STRIDE_NORMALIZE", false);
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: vertex stride normalization={VertexStrideNormalize}{(VertexStrideNormalize ? " (dynamic vertex strides removed from pipeline keys when extended dynamic state is available)" : "")}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineState.cs",
+    """        public PipelineState Clone()
+        {
+""",
+    """        /// <summary>
+        /// Clears vertex binding strides from the key when they are dynamic state, keeping only
+        /// those that change an attribute format in UpdateVertexAttributeDescriptions.
+        /// </summary>
+        public void NormalizeVertexStrides(VulkanRenderer gd)
+        {
+            if (!gd.Capabilities.SupportsExtendedDynamicState)
+            {
+                return;
+            }
+
+            Span<VertexInputAttributeDescription> attributes = Internal.VertexAttributeDescriptions.AsSpan();
+            Span<VertexInputBindingDescription> bindings = Internal.VertexBindingDescriptions.AsSpan();
+            int bindingCount = Math.Min(bindings.Length, (int)VertexBindingDescriptionsCount);
+            int attributeCount = Math.Min(attributes.Length, (int)VertexAttributeDescriptionsCount);
+            ulong keepMask = 0;
+
+            for (int index = 0; index < attributeCount; index++)
+            {
+                VertexInputAttributeDescription attribute = attributes[index];
+                int vbIndex = GetVertexBufferIndex(attribute.Binding);
+
+                if (vbIndex >= 0 && vbIndex < bindingCount)
+                {
+                    uint stride = bindings[vbIndex].Stride;
+
+                    if (stride != 0 && attribute.Offset + FormatTable.GetAttributeFormatSize(attribute.Format) > stride)
+                    {
+                        keepMask |= 1UL << vbIndex;
+                    }
+                }
+            }
+
+            for (int index = 0; index < bindingCount; index++)
+            {
+                if ((keepMask & (1UL << index)) == 0)
+                {
+                    bindings[index].Stride = 0;
+                }
+            }
+        }
+
+        public PipelineState Clone()
+        {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineConverter.cs",
+    """            if (gd.PipelineKeyNormalize)
+            {
+                pipeline.NormalizeRedundantState(gd);
+            }
+
+            return pipeline;
+""",
+    """            if (gd.PipelineKeyNormalize)
+            {
+                pipeline.NormalizeRedundantState(gd);
+            }
+
+            if (gd.VertexStrideNormalize)
+            {
+                pipeline.NormalizeVertexStrides(gd);
+            }
+
+            return pipeline;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """                    normalized.NormalizeRedundantState(_gd);
+                    key = normalized.Internal;
+                }
+""",
+    """                    normalized.NormalizeRedundantState(_gd);
+                    key = normalized.Internal;
+                }
+
+                if (_gd.VertexStrideNormalize)
+                {
+                    PipelineState normalized = default;
+                    normalized.Internal = key;
+                    normalized.NormalizeVertexStrides(_gd);
+                    key = normalized.Internal;
+                }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """                bool normalizeKey = Gd.PipelineKeyNormalize;
+""",
+    """                bool normalizeKey = Gd.PipelineKeyNormalize;
+                bool normalizeStrides = Gd.VertexStrideNormalize;
+                Array33<VertexInputBindingDescription> fullBindings = default;
+
+                if (normalizeStrides)
+                {
+                    fullBindings = _newState.Internal.VertexBindingDescriptions;
+                    _newState.NormalizeVertexStrides(Gd);
+                }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """                    _newState.Internal.Id6 = fullId6;
+""",
+    """                    _newState.Internal.Id6 = fullId6;
+
+                    if (normalizeStrides)
+                    {
+                        _newState.Internal.VertexBindingDescriptions = fullBindings;
+                    }
+"""
+)
+add_experimental_toggle(
+    "MELONX_VERTEX_STRIDE_NORMALIZE",
+    "experimentalVertexStrideNormalize",
+    "Vertex Stride Normalization",
+    "arrow.left.and.right.square",
+    "Experimental: vertex buffer strides are already set per draw, so pipelines no longer need a separate copy for each stride. The same shader drawn with different vertex layouts reuses one pipeline, which means fewer compiles. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineState.cs", "public void NormalizeVertexStrides(VulkanRenderer gd)")
