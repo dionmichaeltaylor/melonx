@@ -12116,3 +12116,237 @@ add_experimental_toggle(
     "Diagnostics: records which texture formats each game views as a different format or writes from shaders, and saves it per game. Rendering is unchanged. Compressible Textures uses this to pick the formats it can safely compress. Play a session with this on before turning that on. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/TextureCompression.cs", "public static bool LearnedSafe(VkFormat format)")
+
+
+# Patch 96: Compressible Textures (MELONX_COMPRESSIBLE_TEXTURES, default off).
+# Uses patch 95's per-game findings to let Metal compress textures losslessly. A colour format
+# qualifies only after it was seen in an earlier session and was never, in any recorded session,
+# viewed as another format or written by shaders. Its textures are then created without
+# VK_IMAGE_USAGE_STORAGE_BIT (so MoltenVK leaves out shaderWrite) and with a
+# VkImageFormatListCreateInfo naming only the format and its sRGB/linear twin (so MoltenVK leaves
+# out pixelFormatView). Metal then compresses them, which cuts render-pass load/store bandwidth,
+# most at high resolution scales. Copies stay correct: MoltenVK copies between textures it cannot
+# reinterpret through a temporary buffer (MVKCmdTransfer.mm). If a game later needs a qualifying
+# format as another format, the view keeps the texture's own format for that session (the effect
+# that used it may look wrong once) and the finding is saved, so the format is not compressed from
+# the next launch on; a storage-image bind is recorded the same way. Tracking is on while this
+# toggle is on, so learning continues without Texture View Census. Aliased storages, depth and
+# block-compressed formats are never changed.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureCompression.cs",
+    """        public static readonly bool Tracking = CensusEnabled;
+""",
+    """        public static readonly bool CompressEnabled = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_COMPRESSIBLE_TEXTURES", false);
+        public static readonly bool Tracking = CensusEnabled || CompressEnabled;
+
+        private static readonly ConcurrentDictionary<(VkFormat, VkFormat), byte> _fallbacks = new();
+        private static readonly ConcurrentDictionary<VkFormat, byte> _compressedFormats = new();
+        private static readonly ConcurrentDictionary<VkFormat, byte> _storageWarnings = new();
+        private static long _compressedTextures;
+
+        /// <summary>
+        /// Whether a new texture of this format may be created compressible.
+        /// </summary>
+        public static bool ShouldCompress(VulkanRenderer gd, VkFormat format, bool ownAllocation)
+        {
+            if (!CompressEnabled || !gd.IsMoltenVk || !ownAllocation || !LearnedSafe(format))
+            {
+                return false;
+            }
+
+            long count = Interlocked.Increment(ref _compressedTextures);
+
+            if (_compressedFormats.TryAdd(format, 0))
+            {
+                Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: compressible textures: {format} textures are now created compressible ({count} so far).");
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// A compressible texture was needed as another format: it keeps its own format this session.
+        /// </summary>
+        public static void NoteFallback(VkFormat storageFormat, VkFormat viewFormat)
+        {
+            if (_fallbacks.TryAdd((storageFormat, viewFormat), 0))
+            {
+                Logger.Notice.PrintMsg(
+                    LogClass.Gpu,
+                    $"DIAGNOSTICS: compressible textures: a {storageFormat} texture was needed as {viewFormat}; kept as {storageFormat} this session, uncompressed from the next launch.");
+            }
+        }
+
+        /// <summary>
+        /// A compressible texture was bound for shader writes.
+        /// </summary>
+        public static void NoteStorageBind(VkFormat format)
+        {
+            if (_storageWarnings.TryAdd(format, 0))
+            {
+                Logger.Notice.PrintMsg(
+                    LogClass.Gpu,
+                    $"DIAGNOSTICS: compressible textures: a {format} texture is written by a shader; uncompressed from the next launch.");
+            }
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureCompression.cs",
+    """                    $"DIAGNOSTICS: texture census={CensusEnabled}; {(_path""",
+    """                    $"DIAGNOSTICS: texture census={CensusEnabled}; compressible textures={CompressEnabled}; {(_path"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureStorage.cs",
+    """        public VkFormat VkFormat { get; }
+""",
+    """        public VkFormat VkFormat { get; }
+
+        /// <summary>
+        /// Created without storage usage and with a linear/sRGB-only format list, so Metal can compress it.
+        /// </summary>
+        public bool Compressible { get; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureStorage.cs",
+    """                flags |= ImageCreateFlags.Create2DArrayCompatibleBit;
+            }
+
+            ImageCreateInfo imageCreateInfo = new()
+""",
+    """                flags |= ImageCreateFlags.Create2DArrayCompatibleBit;
+            }
+
+            VkFormat* compressibleFormats = stackalloc VkFormat[2];
+            ImageFormatListCreateInfo compressibleFormatList = default;
+
+            Compressible = TextureCompression.ShouldCompress(gd, format, foreignAllocation == null);
+
+            if (Compressible)
+            {
+                usage &= ~ImageUsageFlags.StorageBit;
+
+                compressibleFormats[0] = format;
+                compressibleFormats[1] = TextureCompression.GetSrgbPair(format);
+
+                compressibleFormatList = new ImageFormatListCreateInfo
+                {
+                    SType = StructureType.ImageFormatListCreateInfo,
+                    ViewFormatCount = compressibleFormats[1] == format ? 1u : 2u,
+                    PViewFormats = compressibleFormats,
+                };
+            }
+
+            ImageCreateInfo imageCreateInfo = new()
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureStorage.cs",
+    """                Flags = flags,
+            };
+
+            gd.Api.CreateImage(device, in imageCreateInfo, null, out _image).ThrowOnError();
+""",
+    """                Flags = flags,
+            };
+
+            if (Compressible)
+            {
+                imageCreateInfo.PNext = &compressibleFormatList;
+            }
+
+            gd.Api.CreateImage(device, in imageCreateInfo, null, out _image).ThrowOnError();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureView.cs",
+    """            if (TextureCompression.Tracking)
+            {
+                TextureCompression.RecordView(storage.VkFormat, format);
+            }
+""",
+    """            if (TextureCompression.Tracking)
+            {
+                TextureCompression.RecordView(storage.VkFormat, format);
+            }
+
+            if (storage.Compressible && !TextureCompression.IsLinearOrSrgbPair(storage.VkFormat, format))
+            {
+                // MoltenVK cannot reinterpret a compressible texture; keep its own format this session.
+                TextureCompression.NoteFallback(storage.VkFormat, format);
+                format = storage.VkFormat;
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureView.cs",
+    """            ImageUsageFlags usage = TextureStorage.GetImageUsage(info.Format, gd.Capabilities, isMsImageStorageSupported, false);
+""",
+    """            ImageUsageFlags usage = TextureStorage.GetImageUsage(info.Format, gd.Capabilities, isMsImageStorageSupported, false);
+
+            if (storage.Compressible)
+            {
+                usage &= ~ImageUsageFlags.StorageBit;
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureView.cs",
+    """                shaderUsage |= ImageUsageFlags.StorageBit;
+            }
+""",
+    """                shaderUsage |= ImageUsageFlags.StorageBit;
+            }
+
+            if (storage.Compressible)
+            {
+                shaderUsage &= ~ImageUsageFlags.StorageBit;
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/DescriptorSetUpdater.cs",
+    """                if (TextureCompression.Tracking)
+                {
+                    TextureCompression.RecordStorage(view.Storage.VkFormat);
+                }
+""",
+    """                if (TextureCompression.Tracking)
+                {
+                    TextureCompression.RecordStorage(view.Storage.VkFormat);
+                }
+
+                if (view.Storage.Compressible)
+                {
+                    TextureCompression.NoteStorageBind(view.Storage.VkFormat);
+                }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ImageArray.cs",
+    """                    if (TextureCompression.Tracking)
+                    {
+                        TextureCompression.RecordStorage(view.Storage.VkFormat);
+                    }
+""",
+    """                    if (TextureCompression.Tracking)
+                    {
+                        TextureCompression.RecordStorage(view.Storage.VkFormat);
+                    }
+
+                    if (view.Storage.Compressible)
+                    {
+                        TextureCompression.NoteStorageBind(view.Storage.VkFormat);
+                    }
+"""
+)
+add_experimental_toggle(
+    "MELONX_COMPRESSIBLE_TEXTURES",
+    "experimentalCompressibleTextures",
+    "Compressible Textures",
+    "rectangle.compress.vertical",
+    "Experimental: lets the GPU compress render targets and textures losslessly in memory, which cuts memory bandwidth, most at high resolution scales, so higher settings cost less. It only applies to texture formats this game used in an earlier session without needing them in another format or for shader writes, so play one session first (Texture View Census or this toggle on). If a game later needs such a format differently, one effect may look wrong for that session and the format is left alone from then on. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/TextureStorage.cs", "imageCreateInfo.PNext = &compressibleFormatList;")
+assert_contains("src/Ryujinx.Graphics.Vulkan/TextureView.cs", "TextureCompression.NoteFallback(storage.VkFormat, format);")
