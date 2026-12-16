@@ -11742,3 +11742,377 @@ add_experimental_toggle(
 assert_contains("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeAudio.swift", "final class ConsoleHomeAudio")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", "ConsoleHomeAudio.shared.setAmbience(on)")
 assert_absent("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", "    private func sound(_ cue: ConsoleCue) {\n    }")
+
+
+# Patch 95: Texture View Census (MELONX_TEXTURE_CENSUS, default off).
+# Apple GPUs compress textures losslessly in memory, which cuts the bandwidth every render pass
+# spends loading and storing its targets; that cost grows with the resolution scale. Metal skips
+# compression for any texture with the shaderWrite or pixelFormatView usage (Apple: "Optimizing
+# texture data"). MeloNX gives every texture both: Ryujinx sets VK_IMAGE_USAGE_STORAGE_BIT on all
+# images (shaderWrite) and VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT with no format list, which MoltenVK
+# 1.4 turns into pixelFormatView (MVKImage.mm: needsReinterpretation = mutable && no view formats).
+# Most colour formats are never actually viewed as a different format or written by shaders.
+# This patch measures that: with the toggle on, it records per game which colour formats are
+# created, which are ever viewed as a format other than themselves or their sRGB/linear twin
+# (including aliased storages), and which are ever bound as storage images. Findings are logged
+# once each and appended to cache/vulkan/<title>/texture-formats.txt. Rendering is unchanged.
+# Patch 96 reads the file to compress the formats that were never reinterpreted or written.
+(ROOT / "src/Ryujinx.Graphics.Vulkan/TextureCompression.cs").write_text("""using Ryujinx.Common.Configuration;
+using Ryujinx.Common.Logging;
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Threading;
+using VkFormat = Silk.NET.Vulkan.Format;
+
+namespace Ryujinx.Graphics.Vulkan
+{
+    /// <summary>
+    /// Experimental: learns, per game, which colour texture formats are ever viewed as another format
+    /// or written by shaders. Formats that are neither can be created without the Vulkan usage that
+    /// stops Metal from compressing them losslessly.
+    /// </summary>
+    static class TextureCompression
+    {
+        public static readonly bool CensusEnabled = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_TEXTURE_CENSUS", false);
+        public static readonly bool Tracking = CensusEnabled;
+
+        private static readonly object _lock = new();
+        private static readonly object _fileLock = new();
+        private static readonly ConcurrentDictionary<VkFormat, bool> _candidates = new();
+        private static readonly ConcurrentDictionary<VkFormat, VkFormat> _srgbPairs = new();
+
+        // Copy-on-write sets: read without the lock, replaced under it.
+        private static HashSet<VkFormat> _seen = new();
+        private static HashSet<VkFormat> _reinterpreted = new();
+        private static HashSet<VkFormat> _storage = new();
+
+        // What earlier sessions learned (patch 96 relies only on these).
+        private static HashSet<VkFormat> _priorSeen = new();
+        private static HashSet<VkFormat> _priorUnsafe = new();
+
+        private static string _path;
+        private static int _loaded;
+
+        /// <summary>
+        /// Uncompressed colour formats: the only ones Metal can compress losslessly.
+        /// </summary>
+        public static bool IsCandidate(VkFormat format)
+        {
+            return _candidates.GetOrAdd(format, static f =>
+            {
+                if (f == VkFormat.Undefined)
+                {
+                    return false;
+                }
+
+                switch (f)
+                {
+                    case VkFormat.D16Unorm:
+                    case VkFormat.X8D24UnormPack32:
+                    case VkFormat.D32Sfloat:
+                    case VkFormat.S8Uint:
+                    case VkFormat.D16UnormS8Uint:
+                    case VkFormat.D24UnormS8Uint:
+                    case VkFormat.D32SfloatS8Uint:
+                        return false;
+                }
+
+                string name = f.ToString();
+
+                return !name.Contains("Block", StringComparison.Ordinal) && !name.Contains("Pvrtc", StringComparison.Ordinal);
+            });
+        }
+
+        /// <summary>
+        /// The sRGB twin of a linear format or the linear twin of an sRGB one, or the format itself.
+        /// </summary>
+        public static VkFormat GetSrgbPair(VkFormat format)
+        {
+            return _srgbPairs.GetOrAdd(format, static f =>
+            {
+                string name = f.ToString();
+                string twin = null;
+
+                if (name.Contains("Srgb", StringComparison.Ordinal))
+                {
+                    twin = name.Replace("Srgb", "Unorm", StringComparison.Ordinal);
+                }
+                else if (name.Contains("Unorm", StringComparison.Ordinal))
+                {
+                    int index = name.IndexOf("Unorm", StringComparison.Ordinal);
+                    twin = name.Substring(0, index) + "Srgb" + name.Substring(index + 5);
+                }
+
+                return twin != null && Enum.TryParse(twin, out VkFormat pair) && Enum.IsDefined(pair) ? pair : f;
+            });
+        }
+
+        public static bool IsLinearOrSrgbPair(VkFormat a, VkFormat b)
+        {
+            return a == b || GetSrgbPair(a) == b;
+        }
+
+        public static void RecordCreated(VkFormat format)
+        {
+            if (!IsCandidate(format))
+            {
+                return;
+            }
+
+            EnsureLoaded();
+
+            if (!_seen.Contains(format))
+            {
+                Add(ref _seen, format, $"seen {format}", null);
+            }
+        }
+
+        public static void RecordView(VkFormat storageFormat, VkFormat viewFormat)
+        {
+            if (IsLinearOrSrgbPair(storageFormat, viewFormat) || !IsCandidate(storageFormat))
+            {
+                return;
+            }
+
+            EnsureLoaded();
+
+            if (!_reinterpreted.Contains(storageFormat))
+            {
+                Add(ref _reinterpreted, storageFormat, $"reinterpret {storageFormat} {viewFormat}",
+                    $"DIAGNOSTICS: texture census: {storageFormat} textures are viewed as {viewFormat}; this format stays uncompressed.");
+            }
+        }
+
+        public static void RecordStorage(VkFormat format)
+        {
+            if (!IsCandidate(format))
+            {
+                return;
+            }
+
+            EnsureLoaded();
+
+            if (!_storage.Contains(format))
+            {
+                Add(ref _storage, format, $"storage {format}",
+                    $"DIAGNOSTICS: texture census: {format} textures are written by shaders; this format stays uncompressed.");
+            }
+        }
+
+        /// <summary>
+        /// Seen in an earlier session, and never reinterpreted or written by shaders in any session.
+        /// </summary>
+        public static bool LearnedSafe(VkFormat format)
+        {
+            if (!IsCandidate(format))
+            {
+                return false;
+            }
+
+            EnsureLoaded();
+
+            return _priorSeen.Contains(format) && !_priorUnsafe.Contains(format) &&
+                !_reinterpreted.Contains(format) && !_storage.Contains(format);
+        }
+
+        private static void Add(ref HashSet<VkFormat> set, VkFormat format, string line, string message)
+        {
+            lock (_lock)
+            {
+                if (set.Contains(format))
+                {
+                    return;
+                }
+
+                set = new HashSet<VkFormat>(set) { format };
+                Append(line);
+            }
+
+            if (message != null)
+            {
+                Logger.Notice.PrintMsg(LogClass.Gpu, message);
+            }
+        }
+
+        private static void Append(string line)
+        {
+            string path = _path;
+
+            if (path == null)
+            {
+                return;
+            }
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    lock (_fileLock)
+                    {
+                        File.AppendAllText(path, line + Environment.NewLine);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning?.PrintMsg(LogClass.Gpu, $"Texture census could not write {path}: {ex.Message}");
+                }
+            });
+        }
+
+        private static void EnsureLoaded()
+        {
+            if (Volatile.Read(ref _loaded) != 0)
+            {
+                return;
+            }
+
+            lock (_lock)
+            {
+                if (_loaded != 0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    string titleId = Ryujinx.Common.TitleIDs.CurrentApplication.Value.OrDefault();
+
+                    if (!string.IsNullOrEmpty(AppDataManager.BaseDirPath) &&
+                        !string.IsNullOrEmpty(titleId) &&
+                        titleId.IndexOfAny(Path.GetInvalidFileNameChars()) < 0)
+                    {
+                        string directory = Path.Combine(AppDataManager.BaseDirPath, "cache", "vulkan", titleId.ToUpperInvariant());
+
+                        Directory.CreateDirectory(directory);
+                        _path = Path.Combine(directory, "texture-formats.txt");
+
+                        if (File.Exists(_path))
+                        {
+                            foreach (string line in File.ReadAllLines(_path))
+                            {
+                                string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+                                if (parts.Length < 2 || !Enum.TryParse(parts[1], out VkFormat format))
+                                {
+                                    continue;
+                                }
+
+                                switch (parts[0])
+                                {
+                                    case "seen":
+                                        _seen.Add(format);
+                                        break;
+                                    case "reinterpret":
+                                        _reinterpreted.Add(format);
+                                        break;
+                                    case "storage":
+                                        _storage.Add(format);
+                                        break;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning?.PrintMsg(LogClass.Gpu, $"Texture census could not read its file: {ex.Message}");
+                }
+
+                _priorSeen = new HashSet<VkFormat>(_seen);
+                _priorUnsafe = new HashSet<VkFormat>(_reinterpreted);
+                _priorUnsafe.UnionWith(_storage);
+
+                List<VkFormat> safe = new();
+
+                foreach (VkFormat format in _priorSeen)
+                {
+                    if (!_priorUnsafe.Contains(format))
+                    {
+                        safe.Add(format);
+                    }
+                }
+
+                Logger.Notice.PrintMsg(
+                    LogClass.Gpu,
+                    $"DIAGNOSTICS: texture census={CensusEnabled}; {(_path != null ? "per-title file" : "no title id, not saved")}; " +
+                    $"learned {_priorSeen.Count} colour formats, {_reinterpreted.Count} reinterpreted, {_storage.Count} written by shaders; " +
+                    $"never reinterpreted or written: {(safe.Count == 0 ? "none yet" : string.Join(", ", safe))}.");
+
+                Volatile.Write(ref _loaded, 1);
+            }
+        }
+    }
+}
+""", encoding="utf-8")
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureStorage.cs",
+    """            gd.Api.CreateImage(device, in imageCreateInfo, null, out _image).ThrowOnError();
+""",
+    """            gd.Api.CreateImage(device, in imageCreateInfo, null, out _image).ThrowOnError();
+
+            if (TextureCompression.Tracking)
+            {
+                TextureCompression.RecordCreated(format);
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureStorage.cs",
+    """                storage = new TextureStorage(_gd, _device, info, _allocationAuto);
+
+                _aliasedStorages.Add(format, storage);""",
+    """                storage = new TextureStorage(_gd, _device, info, _allocationAuto);
+
+                if (TextureCompression.Tracking)
+                {
+                    TextureCompression.RecordView(VkFormat, storage.VkFormat);
+                }
+
+                _aliasedStorages.Add(format, storage);"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/TextureView.cs",
+    """            VkFormat format = _gd.FormatCapabilities.ConvertToVkFormat(info.Format, isMsImageStorageSupported);
+""",
+    """            VkFormat format = _gd.FormatCapabilities.ConvertToVkFormat(info.Format, isMsImageStorageSupported);
+
+            if (TextureCompression.Tracking)
+            {
+                TextureCompression.RecordView(storage.VkFormat, format);
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/DescriptorSetUpdater.cs",
+    """                iRef = new(stage, view, view.GetIdentityImageView());
+""",
+    """                iRef = new(stage, view, view.GetIdentityImageView());
+
+                if (TextureCompression.Tracking)
+                {
+                    TextureCompression.RecordStorage(view.Storage.VkFormat);
+                }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ImageArray.cs",
+    """                    _textureRefs[index + i].View = view;
+""",
+    """                    _textureRefs[index + i].View = view;
+
+                    if (TextureCompression.Tracking)
+                    {
+                        TextureCompression.RecordStorage(view.Storage.VkFormat);
+                    }
+"""
+)
+add_experimental_toggle(
+    "MELONX_TEXTURE_CENSUS",
+    "experimentalTextureCensus",
+    "Texture View Census",
+    "list.bullet.rectangle",
+    "Diagnostics: records which texture formats each game views as a different format or writes from shaders, and saves it per game. Rendering is unchanged. Compressible Textures uses this to pick the formats it can safely compress. Play a session with this on before turning that on. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/TextureCompression.cs", "public static bool LearnedSafe(VkFormat format)")
