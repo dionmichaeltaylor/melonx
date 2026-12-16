@@ -8902,3 +8902,191 @@ add_experimental_toggle(
     "Experimental: sets cull, depth and stencil state per draw instead of baking it into each pipeline, so one compiled pipeline covers many draw states. Fewer pipelines to build means fewer compile stutters and faster loading. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs", "RecordFixedFunction(gd.ExtendedDynamicStateApi, commandBuffer);")
+
+# Patch 84: Pipeline Key Normalization (MELONX_PIPELINE_KEY_NORMALIZE).
+# Fields that cannot change what the GPU does are cleared from the pipeline key before lookup,
+# so states that differ only in them share one pipeline instead of compiling a new one.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """        internal bool DynamicFixedFunction { get; private set; }
+""",
+    """        internal bool DynamicFixedFunction { get; private set; }
+        internal bool PipelineKeyNormalize { get; private set; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """            DynamicFixedFunction = dynamicFixedFunctionRequested && ExtendedDynamicStateApi != null;
+""",
+    """            DynamicFixedFunction = dynamicFixedFunctionRequested && ExtendedDynamicStateApi != null;
+            PipelineKeyNormalize = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_PIPELINE_KEY_NORMALIZE", false);
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: pipeline key normalization={PipelineKeyNormalize}{(PipelineKeyNormalize ? $" (unused depth, stencil, blend and logic-op fields cleared{(IsMoltenVk ? "; primitive restart and line width fixed for Metal" : "")})" : "")}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineState.cs",
+    """        public PipelineState Clone()
+        {
+""",
+    """        /// <summary>
+        /// Clears key fields that have no effect on the created pipeline.
+        /// </summary>
+        public void NormalizeRedundantState(VulkanRenderer gd)
+        {
+            bool rasterizerDiscard = RasterizerDiscardEnable;
+
+            if (gd.IsMoltenVk)
+            {
+                // Metal always restarts strips at the all-ones index (pipeline creation still clears
+                // it for list topologies) and has no wide lines.
+                PrimitiveRestartEnable = true;
+                LineWidth = 1f;
+            }
+
+            if (!DepthTestEnable || rasterizerDiscard)
+            {
+                // Depth writes only happen when the depth test is enabled.
+                DepthTestEnable = false;
+                DepthWriteEnable = false;
+                DepthCompareOp = 0;
+            }
+
+            if (!StencilTestEnable || rasterizerDiscard)
+            {
+                StencilTestEnable = false;
+                StencilFrontFailOp = 0;
+                StencilFrontPassOp = 0;
+                StencilFrontDepthFailOp = 0;
+                StencilFrontCompareOp = 0;
+                StencilBackFailOp = 0;
+                StencilBackPassOp = 0;
+                StencilBackDepthFailOp = 0;
+                StencilBackCompareOp = 0;
+            }
+
+            // Matches the logic-op enable used at pipeline creation. Metal has no logic ops, so
+            // MoltenVK ignores them (logicOp feature unsupported).
+            if (!LogicOpEnable || rasterizerDiscard || gd.IsMoltenVk || (gd.Vendor != Vendor.Nvidia && !Internal.LogicOpsAllowed))
+            {
+                LogicOpEnable = false;
+                LogicOp = 0;
+            }
+
+            uint integerMask = gd.IsMoltenVk ? Internal.AttachmentIntegerFormatMask : 0;
+            Span<PipelineColorBlendAttachmentState> blends = Internal.ColorBlendAttachmentState.AsSpan();
+            int blendCount = Math.Min(blends.Length, (int)ColorBlendAttachmentStateCount);
+
+            for (int i = 0; i < blendCount; i++)
+            {
+                ref PipelineColorBlendAttachmentState blend = ref blends[i];
+
+                if (!blend.BlendEnable || rasterizerDiscard || (integerMask & (1u << i)) != 0)
+                {
+                    blend = new PipelineColorBlendAttachmentState
+                    {
+                        ColorWriteMask = rasterizerDiscard ? 0 : blend.ColorWriteMask,
+                    };
+                }
+            }
+        }
+
+        public PipelineState Clone()
+        {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineConverter.cs",
+    """            if (gd.DynamicFixedFunction)
+            {
+                pipeline.Internal.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+            }
+
+            return pipeline;
+""",
+    """            if (gd.DynamicFixedFunction)
+            {
+                pipeline.Internal.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+            }
+
+            if (gd.PipelineKeyNormalize)
+            {
+                pipeline.NormalizeRedundantState(gd);
+            }
+
+            return pipeline;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """                if (_gd.DynamicFixedFunction)
+                {
+                    key.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+                }
+""",
+    """                if (_gd.DynamicFixedFunction)
+                {
+                    key.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+                }
+
+                if (_gd.PipelineKeyNormalize)
+                {
+                    PipelineState normalized = default;
+                    normalized.Internal = key;
+                    normalized.NormalizeRedundantState(_gd);
+                    key = normalized.Internal;
+                }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """                ulong fullId6 = _newState.Internal.Id6;
+
+                if (Gd.DynamicFixedFunction)
+                {
+                    _newState.Internal.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+                }
+""",
+    """                ulong fullId0 = _newState.Internal.Id0;
+                ulong fullId6 = _newState.Internal.Id6;
+                Array8<PipelineColorBlendAttachmentState> fullBlend = default;
+                bool normalizeKey = Gd.PipelineKeyNormalize;
+
+                if (normalizeKey)
+                {
+                    fullBlend = _newState.Internal.ColorBlendAttachmentState;
+                    _newState.NormalizeRedundantState(Gd);
+                }
+
+                if (Gd.DynamicFixedFunction)
+                {
+                    _newState.Internal.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+                }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """                finally
+                {
+                    _newState.Internal.Id6 = fullId6;
+                }
+""",
+    """                finally
+                {
+                    _newState.Internal.Id6 = fullId6;
+
+                    if (normalizeKey)
+                    {
+                        _newState.Internal.Id0 = fullId0;
+                        _newState.Internal.ColorBlendAttachmentState = fullBlend;
+                    }
+                }
+"""
+)
+add_experimental_toggle(
+    "MELONX_PIPELINE_KEY_NORMALIZE",
+    "experimentalPipelineKeyNormalize",
+    "Pipeline Key Normalization",
+    "equal.square",
+    "Experimental: ignores pipeline settings that cannot change the picture, such as stencil operations while stencil is off, blend factors while blending is off, and line width on Metal. Draws that differ only in those reuse one pipeline instead of compiling a new one. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineState.cs", "public void NormalizeRedundantState(VulkanRenderer gd)")
