@@ -73,6 +73,13 @@ device with the same scene, all toggles off then all on, relaunching for startup
 | 27 | Opt-in switch for the paid faster runner (`xcode-27-xlarge`), off by default | Planned |
 | 28 | Log comparison page: drop in a toggles-off and a toggles-on log, get fps, frame intervals, GC and GPU-thread numbers side by side | Planned |
 
+## 7. Big swings (research before committing)
+
+| # | Item | Status |
+|---|------|--------|
+| 29 | Native Metal backend: port the experimental Ryujinx Metal renderer so graphics skip the Vulkan to MoltenVK translation entirely. Very large; the upstream renderer was incomplete | Research (very large) |
+| 30 | Backport GPU and CPU fixes from current upstream Ryujinx forks that the pinned MeloNX source does not have | Research |
+
 ## Suggested order
 
 1. GPU-thread rewrite (5).
