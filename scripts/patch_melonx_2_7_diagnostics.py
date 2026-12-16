@@ -13894,3 +13894,77 @@ replace_once(
 """,
 )
 assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "melonxDiagnosticsOffOnce142")
+
+# Patch 110: TV Output 1080p (MELONX_TV_OUTPUT_1080P, default off). On a 4K TV the game's view sits
+# in a 3840x2160 window, so the Vulkan swapchain (sized by MoltenVK from the layer's bounds times
+# its contents scale) is 4K: each frame is scaled from the game's ~900p-1080p image and written at
+# 8.3 million pixels, 2.1x the iPad screen and 4x 1080p, with 4K swapchain images (33 MB each).
+# The games render 1080p at most (1.2x of 900p), so that is upscaling work the TV can do for free.
+# With the toggle on, the game view on an external display caps its contents scale so the
+# swapchain is at most 1920x1080; the TV scales it to its panel. The iPad screen is unchanged.
+# Logs the TV and output sizes.
+replace_once(
+    "src/MeloNX/MeloNX/UI/Emulation/Metal/MetalView.swift",
+    """    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        isMultipleTouchEnabled = true
+        if window == nil { resetTouchTracking() }
+        updateUnboundedPresentTargetFps()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateUnboundedPresentTargetFps()
+    }
+""",
+    """    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        isMultipleTouchEnabled = true
+        if window == nil { resetTouchTracking() }
+        updateUnboundedPresentTargetFps()
+        applyTvOutputCap()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateUnboundedPresentTargetFps()
+        applyTvOutputCap()
+    }
+
+    private var tvOutputCapped = false
+
+    /// TV Output 1080p: on an external display larger than 1080p, render the output at 1080p and let the TV scale it.
+    /// With the toggle off the view's scale is never touched.
+    private func applyTvOutputCap() {
+        guard let screen = window?.windowScene?.screen, bounds.width > 0, bounds.height > 0 else { return }
+
+        let enabled = getenv("MELONX_TV_OUTPUT_1080P").map { String(cString: $0) == "1" } ?? false
+        let external = Air.shared.airScreen.map { $0 === screen } ?? false
+        let screenPixels = "\\(Int(bounds.width * screen.scale))x\\(Int(bounds.height * screen.scale))"
+
+        if enabled && external {
+            let scale = min(screen.scale, 1920 / bounds.width, 1080 / bounds.height)
+
+            tvOutputCapped = true
+
+            guard abs(contentScaleFactor - scale) > 0.001 else { return }
+
+            contentScaleFactor = scale
+            NSLog("%@", "DIAGNOSTICS: TV output \\(Int(bounds.width * scale))x\\(Int(bounds.height * scale)) for a \\(screenPixels) display (TV Output 1080p).")
+        } else if tvOutputCapped {
+            // Moved off the TV mid-game: back to the screen's own scale.
+            tvOutputCapped = false
+            contentScaleFactor = screen.scale
+            NSLog("%@", "DIAGNOSTICS: TV output cap released; output back to \\(screenPixels).")
+        }
+    }
+""",
+)
+add_experimental_toggle(
+    "MELONX_TV_OUTPUT_1080P",
+    "experimentalTvOutput1080p",
+    "TV Output 1080p",
+    "tv",
+    "Experimental: on a 4K TV, sends the picture at 1080p and lets the TV upscale it, instead of upscaling every frame to 4K on the iPad. Games render 1080p at most, so this saves GPU time and memory with little or no visible difference. The iPad screen is unchanged. Applies to the next game launch.",
+)
+assert_contains("src/MeloNX/MeloNX/UI/Emulation/Metal/MetalView.swift", "let scale = min(screen.scale, 1920 / bounds.width, 1080 / bounds.height)")
