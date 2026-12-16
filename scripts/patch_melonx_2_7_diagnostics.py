@@ -13507,3 +13507,63 @@ add_experimental_toggle(
     "Diagnostics: splits the GPU thread's buffer-binding time into its parts (index, vertex, storage, uniform, buffer textures, support buffer) and counts how often each is rebuilt, every 5 seconds in the log. Used to target the next GPU-thread speed-ups. Costs a little CPU while on. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferSupport, bufferStep);")
+
+
+# 3.0: Exit to Library with a TV connected.
+# A game puts its own view on the external display (EmulationView), and the in-game Home menu's
+# "Exit to Library" stopped the game without putting the home screen back there, so the TV kept the
+# frozen game frame. The iPad's Console Home leaves the controller to the TV copy while a display is
+# connected, so after exiting nothing took controller input. The iPad host now puts the TV home screen
+# back whenever it reappears after a game, however the game ended.
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """    /// True while the iPad host is on screen, i.e. no game is running.
+    var hostActive = false
+""",
+    """    /// True while the iPad host is on screen, i.e. no game is running.
+    var hostActive = false
+
+    /// Set when the host goes away for a game, so its return can restore the TV home screen.
+    var gameShownSinceHost = false
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """struct ConsoleHomeHost: View {
+    @Binding var selectedTab: Tab
+""",
+    """struct ConsoleHomeHost: View {
+    @Binding var selectedTab: Tab
+    @EnvironmentObject var ryujinxController: RyujinxController
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """        .onAppear {
+            // Back from a game (or app start): show the console again.
+            bridge.hostActive = true
+            bridge.iPadConsoleHidden = false
+        }
+        .onDisappear {
+            bridge.hostActive = false
+        }
+""",
+    """        .onAppear {
+            // Back from a game (or app start): show the console again.
+            bridge.hostActive = true
+            bridge.iPadConsoleHidden = false
+
+            if bridge.gameShownSinceHost {
+                // The game left its own view on the TV; put the home screen back there.
+                bridge.gameShownSinceHost = false
+                Air.play(AnyView(AirplayView().environmentObject(ryujinxController)))
+                NSLog("%@", "DIAGNOSTICS: console home restored on the TV after a game (display connected: \\(Air.shared.connected)).")
+            }
+        }
+        .onDisappear {
+            bridge.hostActive = false
+            bridge.gameShownSinceHost = true
+        }
+""",
+)
+assert_contains("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", "console home restored on the TV after a game")
