@@ -9462,3 +9462,258 @@ add_experimental_toggle(
     "Experimental: when a game clears a whole screen buffer at the start of a pass, the iPad GPU clears it in tile memory instead of first loading the old image and then drawing over it. Saves memory bandwidth every frame. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/RenderPassHolder.cs", "public unsafe Auto<DisposableRenderPass> GetClearRenderPass(VulkanRenderer gd, Device device, uint clearMask)")
+
+# Patch 86: Metal Shader Profiler (MELONX_METAL_SHADER_PROFILER).
+# Turns on MoltenVK's performance tracking and reads it back with vkGetPerformanceStatisticsMVK.
+# Logs where shader and pipeline build time goes (SPIR-V to MSL, Metal compile, cached library
+# loads, pipeline compile) when loading ends and every 30 s, with render passes per frame.
+(ROOT / "src/Ryujinx.Graphics.Vulkan/MoltenVK/MoltenVkProfiler.cs").write_text("""using Ryujinx.Common.Logging;
+using Silk.NET.Vulkan;
+using System;
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+namespace Ryujinx.Graphics.Vulkan.MoltenVK
+{
+    /// <summary>
+    /// Reads MoltenVK's performance statistics (MVK_PRIVATE_API_VERSION 43 layout) and logs deltas.
+    /// </summary>
+    static class MoltenVkProfiler
+    {
+        private const int TrackerSize = 48; // uint32 count + pad, then latest, previous, average, minimum, maximum.
+        private const int TrackerCount = 24;
+        private const int ExpectedSize = TrackerSize * TrackerCount;
+        private const long ReportIntervalSeconds = 30;
+
+        private static readonly string[] _names =
+        [
+            "hash", "spirv-to-msl", "msl-compile", "msl-load", "msl-compress", "msl-decompress",
+            "library-from-cache", "function-retrieval", "function-specialization", "pipeline-compile", "glsl-to-spirv",
+            "cache-size", "cache-write", "cache-read",
+            "retrieve-cmdbuf", "cmdbuf-encoding", "wait-submit", "submit", "gpu-execution",
+            "retrieve-drawable", "wait-present", "present", "frame-interval",
+            "gpu-memory",
+        ];
+
+        private static readonly object _lock = new();
+        private static nint _device;
+        private static bool _enabled;
+        private static readonly byte[] _current = new byte[ExpectedSize];
+        private static readonly byte[] _previous = new byte[ExpectedSize];
+        private static long _lastReportTicks;
+        private static long _frames;
+
+        public static long RenderPassBegins;
+
+        public static bool Requested => Environment.GetEnvironmentVariable("MELONX_METAL_SHADER_PROFILER") is { Length: > 0 } value && value != "0";
+
+        [DllImport("libMoltenVK.dylib")]
+        private static extern unsafe Result vkGetPerformanceStatisticsMVK(nint device, void* pPerf, nuint* pPerfSize);
+
+        public static unsafe void Initialize(Device device)
+        {
+            if (!Requested || !(OperatingSystem.IsIOS() || OperatingSystem.IsMacOS()))
+            {
+                Logger.Notice.PrintMsg(LogClass.Gpu, "DIAGNOSTICS: Metal shader profiler=False.");
+                return;
+            }
+
+            try
+            {
+                nuint size = 0;
+                vkGetPerformanceStatisticsMVK(device.Handle, null, &size);
+
+                if (size != ExpectedSize)
+                {
+                    Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: Metal shader profiler=False (MoltenVK statistics are {size} bytes, expected {ExpectedSize}).");
+                    return;
+                }
+
+                _device = device.Handle;
+                _enabled = true;
+                _lastReportTicks = Stopwatch.GetTimestamp();
+                Logger.Notice.PrintMsg(LogClass.Gpu, "DIAGNOSTICS: Metal shader profiler=True (MoltenVK timings logged when loading ends and every 30 s).");
+            }
+            catch (Exception exception)
+            {
+                Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: Metal shader profiler=False ({exception.GetType().Name}).");
+            }
+        }
+
+        /// <summary>Called once per present.</summary>
+        public static void Tick()
+        {
+            if (!_enabled)
+            {
+                return;
+            }
+
+            _frames++;
+
+            long now = Stopwatch.GetTimestamp();
+
+            if (now - _lastReportTicks >= ReportIntervalSeconds * Stopwatch.Frequency)
+            {
+                Report("last 30 s", delta: true);
+            }
+        }
+
+        public static unsafe void Report(string label, bool delta)
+        {
+            if (!_enabled)
+            {
+                return;
+            }
+
+            lock (_lock)
+            {
+                nuint size = ExpectedSize;
+
+                fixed (byte* pCurrent = _current)
+                {
+                    if (vkGetPerformanceStatisticsMVK(_device, pCurrent, &size) is not (Result.Success or Result.Incomplete))
+                    {
+                        return;
+                    }
+                }
+
+                long frames = _frames;
+                long passes = RenderPassBegins;
+
+                string shader = Section(0, 11, delta);
+                string cache = Section(11, 14, delta);
+                string queue = Section(14, 23, delta);
+                double gpuMemoryMiB = Read(_current, 23).Latest / 1024.0;
+
+                Logger.Notice.PrintMsg(LogClass.Gpu,
+                    $"DIAGNOSTICS: Metal profile ({label}) shaders: {shader}; pipeline cache: {cache}; queue: {queue}; " +
+                    $"gpu-memory={gpuMemoryMiB:F0} MiB, frames={frames}, render-passes={passes}{(frames > 0 ? $" ({(double)passes / frames:F1}/frame)" : "")}.");
+
+                if (delta)
+                {
+                    System.Buffer.BlockCopy(_current, 0, _previous, 0, ExpectedSize);
+                    _frames = 0;
+                    RenderPassBegins = 0;
+                    _lastReportTicks = Stopwatch.GetTimestamp();
+                }
+            }
+        }
+
+        private static string Section(int start, int end, bool delta)
+        {
+            System.Text.StringBuilder builder = new();
+
+            for (int i = start; i < end; i++)
+            {
+                (uint count, double _, double average, double maximum) = Read(_current, i);
+                (uint previousCount, double _, double previousAverage, double _) = delta ? Read(_previous, i) : default;
+
+                long countDelta = (long)count - previousCount;
+                double totalMs = count * average - (delta ? previousCount * previousAverage : 0);
+
+                if (countDelta <= 0)
+                {
+                    continue;
+                }
+
+                if (builder.Length != 0)
+                {
+                    builder.Append(", ");
+                }
+
+                builder.Append($"{_names[i]} {countDelta}x avg {totalMs / countDelta:F2} ms max {maximum:F1} ms total {totalMs:F0} ms");
+            }
+
+            return builder.Length == 0 ? "none" : builder.ToString();
+        }
+
+        private static (uint Count, double Latest, double Average, double Maximum) Read(byte[] data, int index)
+        {
+            ReadOnlySpan<byte> tracker = data.AsSpan(index * TrackerSize, TrackerSize);
+
+            return (
+                BinaryPrimitives.ReadUInt32LittleEndian(tracker),
+                BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(tracker[8..])),
+                BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(tracker[24..])),
+                BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(tracker[40..])));
+        }
+    }
+}
+""", encoding="utf-8")
+
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/MoltenVK/MVKInitialization.cs",
+    """            config.ResumeLostDevice = true;
+""",
+    """            config.ResumeLostDevice = true;
+
+            if (MoltenVkProfiler.Requested)
+            {
+                // Statistics are read back with vkGetPerformanceStatisticsMVK; no periodic MoltenVK logging.
+                config.PerformanceTracking = true;
+                config.PerformanceLoggingFrameCount = 0;
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """            TileClearLoadOp = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_TILE_CLEAR", false);
+""",
+    """            TileClearLoadOp = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_TILE_CLEAR", false);
+            MoltenVK.MoltenVkProfiler.Initialize(_device);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            RecordPresentCall();
+""",
+    """            RecordPresentCall();
+            MoltenVK.MoltenVkProfiler.Tick();
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            _loadingPhase = false;
+
+            Logger.Notice.PrintMsg(
+""",
+    """            _loadingPhase = false;
+
+            MoltenVK.MoltenVkProfiler.Report("loading, since start", delta: true);
+
+            Logger.Notice.PrintMsg(
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """                Gd.Api.CmdBeginRenderPass(CommandBuffer, in renderPassBeginInfo, SubpassContents.Inline);
+                RenderPassActive = true;
+            }
+        }
+""",
+    """                Gd.Api.CmdBeginRenderPass(CommandBuffer, in renderPassBeginInfo, SubpassContents.Inline);
+                RenderPassActive = true;
+                MoltenVK.MoltenVkProfiler.RenderPassBegins++;
+            }
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """            RenderPassActive = true;
+            _tileClearPasses++;
+""",
+    """            RenderPassActive = true;
+            _tileClearPasses++;
+            MoltenVK.MoltenVkProfiler.RenderPassBegins++;
+"""
+)
+add_experimental_toggle(
+    "MELONX_METAL_SHADER_PROFILER",
+    "experimentalMetalShaderProfiler",
+    "Metal Shader Profiler",
+    "stopwatch",
+    "Diagnostic: asks MoltenVK to time its shader work and writes it to the log when loading ends and every 30 seconds, split into SPIR-V to Metal conversion, Metal compile, cache loads and pipeline compile, plus render passes per frame. Small overhead. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/MoltenVK/MoltenVkProfiler.cs", "vkGetPerformanceStatisticsMVK(nint device, void* pPerf, nuint* pPerfSize)")
