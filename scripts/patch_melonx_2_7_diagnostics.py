@@ -12931,3 +12931,127 @@ add_experimental_toggle(
 )
 assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "LifecycleDiagnostics.shared.setEnabled(lifecycleDiagnostics)")
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "DIAGNOSTICS: pipeline cache load took")
+
+
+# Console Home controller fix (part of the Console Home toggle).
+# Controller menu input goes to the most recently registered screen. Console Home registered 0.35 s
+# after appearing, but the library underneath registers again whenever its views appear or become
+# navigable (for example once the game list finishes loading), and then took the controller, so the
+# console's carousel could not be moved. Menu listeners now carry a priority: input goes to the most
+# recent listener of the highest priority. Console Home uses priority 1 while it is shown and no game
+# is running; every other screen keeps priority 0 and behaves as before. With Console Home off
+# nothing registers at priority 1, so behaviour is unchanged.
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift",
+    """    private var menuListeners: [(id: UUID, handler: (MenuNavigation) -> Void)] = []
+""",
+    """    private var menuListeners: [(id: UUID, priority: Int, handler: (MenuNavigation) -> Void)] = []
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift",
+    """    func beginMenuNavigation(_ id: UUID, handler: @escaping (MenuNavigation) -> Void) {
+        if let index = menuListeners.firstIndex(where: { $0.id == id }) {
+            menuListeners[index].handler = handler
+        } else {
+            menuListeners.append((id, handler))
+        }
+""",
+    """    func beginMenuNavigation(_ id: UUID, priority: Int = 0, handler: @escaping (MenuNavigation) -> Void) {
+        if let index = menuListeners.firstIndex(where: { $0.id == id }) {
+            menuListeners[index].handler = handler
+            menuListeners[index].priority = priority
+        } else {
+            menuListeners.append((id, priority, handler))
+        }
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift",
+    """        navigator.start { [weak self] event in
+            self?.menuListeners.last?.handler(event)
+        }
+""",
+    """        navigator.start { [weak self] event in
+            guard let self else { return }
+
+            // The most recent listener of the highest priority gets the input.
+            let highest = self.menuListeners.map { $0.priority }.max() ?? 0
+
+            self.menuListeners.last(where: { $0.priority == highest })?.handler(event)
+        }
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/Menu/MenuFocusView.swift",
+    """    let isActive: Bool
+    let handler: (MenuNavigation) -> Void
+""",
+    """    let isActive: Bool
+    var priority: Int = 0
+    let handler: (MenuNavigation) -> Void
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/Menu/MenuFocusView.swift",
+    """        ControllerManager.shared.beginMenuNavigation(id) { [box] event in
+            box.handler(event)
+        }
+""",
+    """        ControllerManager.shared.beginMenuNavigation(id, priority: priority) { [box] event in
+            box.handler(event)
+        }
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/Menu/MenuFocusView.swift",
+    """    func menuNavigation(isActive: Bool = true, _ handler: @escaping (MenuNavigation) -> Void) -> some View {
+        modifier(MenuNavigationModifier(isActive: isActive, handler: handler))
+    }
+""",
+    """    func menuNavigation(isActive: Bool = true, _ handler: @escaping (MenuNavigation) -> Void) -> some View {
+        modifier(MenuNavigationModifier(isActive: isActive, handler: handler))
+    }
+
+    /// Like menuNavigation, but wins over listeners of a lower priority however recently they registered.
+    func menuNavigation(isActive: Bool = true, priority: Int, _ handler: @escaping (MenuNavigation) -> Void) -> some View {
+        modifier(MenuNavigationModifier(isActive: isActive, priority: priority, handler: handler))
+    }
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """        .menuNavigation(isActive: navigationActive) { event in
+            navigate(event)
+        }
+""",
+    """        .menuNavigation(isActive: navigationActive, priority: 1) { event in
+            navigate(event)
+        }
+        .onChange(of: navigationActive) { active in
+            NSLog("%@", "DIAGNOSTICS: console home controller input \\(active ? "on" : "off") (\\(isExternal ? "TV" : "iPad")).")
+        }
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """    private var navigationActive: Bool {
+        navigationReady && !launching && (isExternal || !displayConnected)
+    }
+""",
+    """    private var navigationActive: Bool {
+        navigationReady && !launching && emulationStopped && (isExternal || !displayConnected)
+    }
+
+    // The TV home screen can stay up while a game starts; it must not take the in-game menu's input.
+    private var emulationStopped: Bool {
+        if case .stopped = ryujinxController.isRunning {
+            return true
+        }
+
+        return false
+    }
+""",
+)
+assert_contains("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", ".menuNavigation(isActive: navigationActive, priority: 1)")
+assert_contains("src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift", "self.menuListeners.last(where: { $0.priority == highest })?.handler(event)")
