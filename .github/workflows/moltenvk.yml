@@ -78,6 +78,22 @@ jobs:
               echo "::endgroup::"
               echo "Last 80 lines of the dependency build log:"
               tail -n 80 "$RUNNER_TEMP/dependencies-build.log"
+              # xcodebuild printed no compile errors, so the failure is in project setup. Rerun the same
+              # build directly with a result bundle and print what Xcode recorded.
+              echo "::group::Schemes and destinations"
+              xcodebuild -list -project ExternalDependencies.xcodeproj || true
+              xcodebuild -showdestinations -project ExternalDependencies.xcodeproj -scheme ExternalDependencies-iOS || true
+              xcodebuild -showsdks || true
+              echo "::endgroup::"
+              echo "::group::Direct dependency build"
+              xcodebuild -project ExternalDependencies.xcodeproj -scheme ExternalDependencies-iOS \
+                -destination "generic/platform=iOS" -configuration Release \
+                -derivedDataPath External/build/Intermediates/iOS \
+                -resultBundlePath "$RUNNER_TEMP/dependencies.xcresult" build 2>&1 | tail -n 150 || true
+              echo "::endgroup::"
+              echo "Errors recorded by Xcode:"
+              xcrun xcresulttool get build-results --path "$RUNNER_TEMP/dependencies.xcresult" 2>&1 | head -n 150 \
+                || xcrun xcresulttool get --legacy --format json --path "$RUNNER_TEMP/dependencies.xcresult" 2>&1 | head -n 150 || true
               exit 1
             fi
             tail -n 5 "$RUNNER_TEMP/dependencies-build.log"
