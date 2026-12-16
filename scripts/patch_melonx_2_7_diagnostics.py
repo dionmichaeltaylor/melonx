@@ -14148,3 +14148,77 @@ add_experimental_toggle(
 )
 assert_contains("src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs", "KernelYieldTuning.TrySkipYield(context, currentThread)")
 assert_contains("src/Ryujinx.HLE/HOS/Kernel/SupervisorCall/Syscall.cs", "KernelYieldTuning.CountSleep(timeout);")
+
+# Patch 112: MoltenVK library diagnostic. When Vulkan starts, log which MoltenVK file the process
+# is using and its size, so a log shows whether a run used the stock library (4,929,088 bytes) or
+# the Own MoltenVK test IPA's build. Log line only; no behavior change.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/MoltenVK/MVKInitialization.cs",
+    """using Silk.NET.Core.Loader;
+using Silk.NET.Vulkan;
+using System;
+""",
+    """using Ryujinx.Common.Logging;
+using Silk.NET.Core.Loader;
+using Silk.NET.Vulkan;
+using System;
+using System.IO;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/MoltenVK/MVKInitialization.cs",
+    """            vkSetMoltenVKConfigurationMVK(nint.Zero, config, configSize);
+        }
+""",
+    """            vkSetMoltenVKConfigurationMVK(nint.Zero, config, configSize);
+
+            LogLoadedLibrary();
+        }
+
+        private const long StockLibrarySize = 4929088;
+
+        [LibraryImport("libSystem.dylib", EntryPoint = "dlsym", StringMarshalling = StringMarshalling.Utf8)]
+        private static partial nint MvkDlsym(nint handle, string symbol);
+
+        [LibraryImport("libSystem.dylib", EntryPoint = "dladdr")]
+        private static partial int MvkDladdr(nint address, out MvkDlInfo info);
+
+        private struct MvkDlInfo
+        {
+            public nint FileName;
+            public nint FileBase;
+            public nint SymbolName;
+            public nint SymbolAddress;
+        }
+
+        /// <summary>
+        /// Logs which MoltenVK library file is loaded and its size (stock or the Own MoltenVK test build).
+        /// </summary>
+        private static void LogLoadedLibrary()
+        {
+            try
+            {
+                const nint RtldDefault = -2;
+
+                nint symbol = MvkDlsym(RtldDefault, "vkGetMoltenVKConfigurationMVK");
+
+                if (symbol == nint.Zero || MvkDladdr(symbol, out MvkDlInfo info) == 0 || info.FileName == nint.Zero)
+                {
+                    Logger.Notice.Print(LogClass.Gpu, "DIAGNOSTICS: MoltenVK library could not be located.");
+                    return;
+                }
+
+                string path = Marshal.PtrToStringUTF8(info.FileName) ?? string.Empty;
+                long size = File.Exists(path) ? new FileInfo(path).Length : -1;
+                string build = size == StockLibrarySize ? "stock build" : "own build (not the stock size)";
+
+                Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: MoltenVK library {Path.GetFileName(path)}, {size} bytes: {build}.");
+            }
+            catch (Exception ex)
+            {
+                Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: MoltenVK library check failed: {ex.Message}");
+            }
+        }
+""",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/MoltenVK/MVKInitialization.cs", "DIAGNOSTICS: MoltenVK library {Path.GetFileName(path)}")
