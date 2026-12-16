@@ -12769,3 +12769,165 @@ add_experimental_toggle(
     "Diagnostics: logs every .NET garbage-collection pause of 25 ms or more, and the longest pause each minute, to find out whether memory clean-up causes the remaining freezes. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Cpu/LightningJit/GcLatency.cs", "DIAGNOSTICS: GC pause {pauseMs:F0} ms")
+
+
+# Patch 100: Lifecycle & Load Diagnostics (MELONX_LIFECYCLE_DIAGNOSTICS, default off).
+# Two build 138 logs had long silent stretches: an AoC load with nothing logged for 2 min 10 s (the
+# app had been left, so iOS suspended it) and a BOTW pipeline cache load of 91 s (Metal recompiled
+# all 4,267 shaders at about 110 ms each because iPadOS's own compiled-shader cache was empty). Both
+# looked like hangs. With the toggle on: the app logs when it stops being active, goes to the
+# background, comes back (with how long it was away) and when iOS sends a memory warning; and the
+# Vulkan pipeline cache load logs progress every 5 s, and explains a load that took over 15 s.
+(ROOT / "src/MeloNX/MeloNX/Core/LifecycleDiagnostics.swift").write_text("""//
+//  LifecycleDiagnostics.swift
+//  MeloNX
+//
+//  Experimental: logs app lifecycle changes, so a gap in a log can be told apart from a hang.
+//  Controlled by the Lifecycle & Load Diagnostics toggle (MELONX_LIFECYCLE_DIAGNOSTICS).
+//
+
+import Foundation
+import UIKit
+
+nonisolated final class LifecycleDiagnostics: @unchecked Sendable {
+    static let shared = LifecycleDiagnostics()
+
+    private let lock = NSLock()
+    private var observers: [NSObjectProtocol] = []
+    private var enabled = false
+    private var inactiveSince: Date?
+    private var backgroundSince: Date?
+
+    private init() {}
+
+    func setEnabled(_ value: Bool) {
+        lock.lock()
+        enabled = value
+        let needsObservers = value && observers.isEmpty
+        lock.unlock()
+
+        guard needsObservers else { return }
+
+        let center = NotificationCenter.default
+        var added: [NSObjectProtocol] = []
+
+        added.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.record { state in
+                state.inactiveSince = Date()
+                return "app is no longer active (app switcher, Control Center, a notification or the screen locking)."
+            }
+        })
+        added.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.record { state in
+                state.backgroundSince = Date()
+                return "app moved to the background; iOS suspends emulation until it comes back."
+            }
+        })
+        added.append(center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.record { state in
+                let away = state.backgroundSince.map { Date().timeIntervalSince($0) } ?? 0
+                state.backgroundSince = nil
+                return String(format: "app returned to the foreground after %.1f s in the background.", away)
+            }
+        })
+        added.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.record { state in
+                guard let since = state.inactiveSince else { return nil }
+                state.inactiveSince = nil
+                return String(format: "app is active again after %.1f s.", Date().timeIntervalSince(since))
+            }
+        })
+        added.append(center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.record { _ in "iOS sent a memory warning." }
+        })
+
+        lock.lock()
+        observers.append(contentsOf: added)
+        lock.unlock()
+    }
+
+    private func record(_ update: (LifecycleDiagnostics) -> String?) {
+        lock.lock()
+        guard enabled else {
+            lock.unlock()
+            return
+        }
+        let message = update(self)
+        lock.unlock()
+
+        if let message {
+            NSLog("%@", "DIAGNOSTICS: lifecycle: \\(message)")
+        }
+    }
+}
+""")
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        NSLog("%@", "DIAGNOSTICS: console home sounds \\((nativeSettingsManager.experimentalConsoleHomeSounds(false).value as Bool) ? "on" : "off").")
+""",
+    """        NSLog("%@", "DIAGNOSTICS: console home sounds \\((nativeSettingsManager.experimentalConsoleHomeSounds(false).value as Bool) ? "on" : "off").")
+        let lifecycleDiagnostics = nativeSettingsManager.experimentalLifecycleDiagnostics(false).value as Bool
+        LifecycleDiagnostics.shared.setEnabled(lifecycleDiagnostics)
+        NSLog("%@", "DIAGNOSTICS: lifecycle diagnostics \\(lifecycleDiagnostics ? "on" : "off").")
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            void LoadSlot(int slot)
+            {
+                bool isMain = slot == workerCount;
+
+                using MappedSnapshot snapshot = OpenSnapshot(isMain ? mainCachePath : workerCachePaths[slot], isMain ? MainCacheBudget : workerBudget);
+
+                loadedBytes[slot] = snapshot?.Length ?? 0;
+                loadedCaches[slot] = CreateCache(snapshot, isMain ? "main" : $"worker {slot}");
+            }
+""",
+    """            bool loadDiagnostics = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_LIFECYCLE_DIAGNOSTICS", false);
+            int loadedSlots = 0;
+
+            using System.Threading.Timer loadProgress = loadDiagnostics
+                ? new System.Threading.Timer(_ => Logger.Notice.PrintMsg(
+                    LogClass.Gpu,
+                    $"DIAGNOSTICS: pipeline cache load {System.Diagnostics.Stopwatch.GetElapsedTime(loadStart).TotalSeconds:F0} s in; {System.Threading.Volatile.Read(ref loadedSlots)} of {workerCount + 1} caches done."), null, 5000, 5000)
+                : null;
+
+            void LoadSlot(int slot)
+            {
+                bool isMain = slot == workerCount;
+
+                using MappedSnapshot snapshot = OpenSnapshot(isMain ? mainCachePath : workerCachePaths[slot], isMain ? MainCacheBudget : workerBudget);
+
+                loadedBytes[slot] = snapshot?.Length ?? 0;
+                loadedCaches[slot] = CreateCache(snapshot, isMain ? "main" : $"worker {slot}");
+                System.Threading.Interlocked.Increment(ref loadedSlots);
+            }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """            long mainSnapshotBytes = loadedBytes[workerCount];
+""",
+    """            loadProgress?.Dispose();
+
+            double loadSeconds = System.Diagnostics.Stopwatch.GetElapsedTime(loadStart).TotalSeconds;
+
+            if (loadDiagnostics && loadSeconds > 15)
+            {
+                Logger.Notice.PrintMsg(
+                    LogClass.Gpu,
+                    $"DIAGNOSTICS: pipeline cache load took {loadSeconds:F0} s. That usually means iPadOS's own compiled Metal shader cache was empty (after an app install or update, an iPadOS update, or low storage), so Metal recompiled every shader; the next launch should load in a few seconds.");
+            }
+
+            long mainSnapshotBytes = loadedBytes[workerCount];
+""",
+)
+add_experimental_toggle(
+    "MELONX_LIFECYCLE_DIAGNOSTICS",
+    "experimentalLifecycleDiagnostics",
+    "Lifecycle & Load Diagnostics",
+    "clock.arrow.circlepath",
+    "Diagnostics: logs when the app leaves or returns to the foreground (and for how long), iOS memory warnings, and progress during a slow pipeline cache load, so gaps in a log are not mistaken for hangs. Applies to the next game launch.",
+)
+assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", "LifecycleDiagnostics.shared.setEnabled(lifecycleDiagnostics)")
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "DIAGNOSTICS: pipeline cache load took")
