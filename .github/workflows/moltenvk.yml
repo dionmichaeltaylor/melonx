@@ -1,0 +1,96 @@
+name: MoltenVK from source
+run-name: MoltenVK ${{ inputs.moltenvk_ref }} from source (${{ github.ref_name }})
+
+# Builds MoltenVK for iOS from source, with this repository's patches applied, and uploads
+# libMoltenVK.dylib. Manual only: it does not change the IPA build. The bundled library in the
+# pinned MeloNX source is stock MoltenVK 1.4.0, so v1.4.0 with no patches is the baseline to compare.
+
+on:
+  workflow_dispatch:
+    inputs:
+      moltenvk_ref:
+        description: MoltenVK tag or commit
+        required: true
+        default: v1.4.0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moltenvk-${{ github.ref }}-${{ inputs.moltenvk_ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build MoltenVK for iOS
+    runs-on: xcode-27
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+
+      - name: Clone MoltenVK
+        run: |
+          set -euo pipefail
+          git clone https://github.com/KhronosGroup/MoltenVK.git MoltenVK
+          git -C MoltenVK checkout --quiet "${{ inputs.moltenvk_ref }}"
+          git -C MoltenVK log -1 --format='MoltenVK %H %ad %s' --date=short
+
+      - name: Apply MeloNX MoltenVK patches
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          patches=(scripts/moltenvk-patches/*.patch)
+          echo "${#patches[@]} patch(es)"
+          for patch in "${patches[@]}"; do
+            echo "Applying $patch"
+            git -C MoltenVK apply --verbose "$GITHUB_WORKSPACE/$patch"
+          done
+          git -C MoltenVK diff --stat
+
+      - name: Restore MoltenVK dependencies
+        uses: actions/cache@v4
+        with:
+          path: MoltenVK/External
+          key: moltenvk-external-ios-${{ inputs.moltenvk_ref }}-${{ hashFiles('MoltenVK/ExternalRevisions/*') }}
+
+      - name: Build dependencies
+        run: |
+          set -euo pipefail
+          cd MoltenVK
+          xcodebuild -version
+          if [ -d External/build/Release ]; then
+            echo "Dependencies restored from cache."
+          else
+            ./fetchDependencies --ios
+          fi
+
+      - name: Build MoltenVK
+        run: |
+          set -euo pipefail
+          cd MoltenVK
+          make ios
+          find Package -name 'libMoltenVK.dylib' -print
+
+      - name: Inspect library
+        run: |
+          set -euo pipefail
+          dylib="$(find MoltenVK/Package -path '*ios-arm64/*' -name 'libMoltenVK.dylib' | head -1)"
+          if [ -z "$dylib" ]; then dylib="$(find MoltenVK/Package -name 'libMoltenVK.dylib' | grep -iv simulator | head -1)"; fi
+          test -n "$dylib"
+          mkdir -p out
+          cp "$dylib" out/libMoltenVK.dylib
+          lipo -info out/libMoltenVK.dylib
+          otool -l out/libMoltenVK.dylib | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' | head -20
+          otool -L out/libMoltenVK.dylib
+          ls -l out/libMoltenVK.dylib
+          strings out/libMoltenVK.dylib | grep -E '^1\.4\.[0-9]+$' | head -3 || true
+          (cd MoltenVK && git rev-parse HEAD && git diff --stat) > out/BUILD-INFO.txt
+
+      - name: Upload library
+        uses: actions/upload-artifact@v4
+        with:
+          name: libMoltenVK-ios-${{ inputs.moltenvk_ref }}
+          path: out/
+          if-no-files-found: error
