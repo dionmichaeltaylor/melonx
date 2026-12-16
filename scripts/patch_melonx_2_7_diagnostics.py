@@ -14150,8 +14150,9 @@ assert_contains("src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs", "KernelYie
 assert_contains("src/Ryujinx.HLE/HOS/Kernel/SupervisorCall/Syscall.cs", "KernelYieldTuning.CountSleep(timeout);")
 
 # Patch 112: MoltenVK library diagnostic. When Vulkan starts, log which MoltenVK file the process
-# is using and its size, so a log shows whether a run used the stock library (4,929,088 bytes) or
-# the Own MoltenVK test IPA's build. Log line only; no behavior change.
+# is using and its size, so a log shows whether a run used the stock library (about 4.97 MB once
+# signed in the app) or the Own MoltenVK test IPA's build (about 5.2 MB or more). Log line only;
+# no behavior change.
 replace_once(
     "src/Ryujinx.Graphics.Vulkan/MoltenVK/MVKInitialization.cs",
     """using Silk.NET.Core.Loader;
@@ -14175,7 +14176,9 @@ replace_once(
             LogLoadedLibrary();
         }
 
-        private const long StockLibrarySize = 4929088;
+        // The stock library is 4,929,088 bytes in the source and 4,967,888 once signed in the app; the
+        // Own MoltenVK build is about 5.2 MB or more (newer SDK and compiler).
+        private const long OwnBuildMinimumSize = 5_100_000;
 
         [LibraryImport("libSystem.dylib", EntryPoint = "dlsym", StringMarshalling = StringMarshalling.Utf8)]
         private static partial nint MvkDlsym(nint handle, string symbol);
@@ -14210,7 +14213,7 @@ replace_once(
 
                 string path = Marshal.PtrToStringUTF8(info.FileName) ?? string.Empty;
                 long size = File.Exists(path) ? new FileInfo(path).Length : -1;
-                string build = size == StockLibrarySize ? "stock build" : "own build (not the stock size)";
+                string build = size < 0 ? "size unknown" : size < OwnBuildMinimumSize ? "stock build" : "own build";
 
                 Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: MoltenVK library {Path.GetFileName(path)}, {size} bytes: {build}.");
             }
