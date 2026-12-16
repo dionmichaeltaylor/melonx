@@ -13856,3 +13856,41 @@ replace_once(
 )
 assert_contains("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", "bridge.route(event)")
 assert_absent("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", ".menuNavigation(isActive: navigationActive, priority: 1)")
+
+# Patch 109: switch the profiling diagnostics off once (build 142). They already default to off,
+# but once turned on they stay on, and at Breath of the Wild's draw rate (110-140k per second) the
+# GPU-thread, texture-path and buffer-path timers cost an estimated 30-50 ms of GPU-thread time per
+# second. On the first launch of this build every profiling diagnostic is set back to off; any can
+# be turned on again in Settings for a test run. The frame-rate, frame-interval, GPU heartbeat and
+# GC summary lines are not toggles and stay in the log.
+replace_once(
+    "src/MeloNX/MeloNX/UI/MeloNXApp.swift",
+    """    for env in environment { env.set() }
+""",
+    """    let diagnosticsResetKey = "melonxDiagnosticsOffOnce142"
+
+    if !UserDefaults.standard.bool(forKey: diagnosticsResetKey) {
+        let diagnosticKeys = [
+            "experimentalGpuProfile",
+            "experimentalTexturePathProfile",
+            "experimentalPoolCounters",
+            "experimentalBufferPathProfile",
+            "experimentalGuestCpuProfile",
+            "experimentalMetalShaderProfiler",
+            "experimentalGcPauseLog",
+            "experimentalLifecycleDiagnostics",
+        ]
+        let wereOn = diagnosticKeys.filter { UserDefaults.standard.bool(forKey: $0) }
+
+        for key in diagnosticKeys {
+            UserDefaults.standard.set(false, forKey: key)
+        }
+
+        UserDefaults.standard.set(true, forKey: diagnosticsResetKey)
+        NSLog("%@", "DIAGNOSTICS: profiling diagnostics switched off once for this build (were on: \\(wereOn.isEmpty ? "none" : wereOn.joined(separator: ", "))).")
+    }
+
+    for env in environment { env.set() }
+""",
+)
+assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "melonxDiagnosticsOffOnce142")
