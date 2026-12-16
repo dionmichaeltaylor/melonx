@@ -1,11 +1,16 @@
 name: MoltenVK from source
-run-name: MoltenVK ${{ inputs.moltenvk_ref }} from source (${{ github.ref_name }})
+run-name: MoltenVK ${{ inputs.moltenvk_ref || 'v1.4.0' }} from source (${{ github.ref_name }})
 
 # Builds MoltenVK for iOS from source, with this repository's patches applied, and uploads
 # libMoltenVK.dylib. Manual only: it does not change the IPA build. The bundled library in the
 # pinned MeloNX source is stock MoltenVK 1.4.0, so v1.4.0 with no patches is the baseline to compare.
+# Runs on a push to the moltenvk-build branch (v1.4.0), or manually where the workflow is on the
+# default branch.
 
 on:
+  push:
+    branches:
+      - moltenvk-build
   workflow_dispatch:
     inputs:
       moltenvk_ref:
@@ -17,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: moltenvk-${{ github.ref }}-${{ inputs.moltenvk_ref }}
+  group: moltenvk-${{ github.ref }}-${{ inputs.moltenvk_ref || 'v1.4.0' }}
   cancel-in-progress: true
 
 jobs:
@@ -34,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone https://github.com/KhronosGroup/MoltenVK.git MoltenVK
-          git -C MoltenVK checkout --quiet "${{ inputs.moltenvk_ref }}"
+          git -C MoltenVK checkout --quiet "${{ inputs.moltenvk_ref || 'v1.4.0' }}"
           git -C MoltenVK log -1 --format='MoltenVK %H %ad %s' --date=short
 
       - name: Apply MeloNX MoltenVK patches
@@ -53,7 +58,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: MoltenVK/External
-          key: moltenvk-external-ios-${{ inputs.moltenvk_ref }}-${{ hashFiles('MoltenVK/ExternalRevisions/*') }}
+          key: moltenvk-external-ios-${{ inputs.moltenvk_ref || 'v1.4.0' }}-${{ hashFiles('MoltenVK/ExternalRevisions/*') }}
 
       - name: Build dependencies
         run: |
@@ -91,6 +96,6 @@ jobs:
       - name: Upload library
         uses: actions/upload-artifact@v4
         with:
-          name: libMoltenVK-ios-${{ inputs.moltenvk_ref }}
+          name: libMoltenVK-ios-${{ inputs.moltenvk_ref || 'v1.4.0' }}
           path: out/
           if-no-files-found: error
