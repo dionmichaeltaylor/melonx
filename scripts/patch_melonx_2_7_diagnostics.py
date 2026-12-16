@@ -9090,3 +9090,375 @@ add_experimental_toggle(
     "Experimental: ignores pipeline settings that cannot change the picture, such as stencil operations while stencil is off, blend factors while blending is off, and line width on Metal. Draws that differ only in those reuse one pipeline instead of compiling a new one. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineState.cs", "public void NormalizeRedundantState(VulkanRenderer gd)")
+
+# Patch 85: Tile Clear Load-Op (MELONX_TILE_CLEAR).
+# A full-target clear at the start of a render pass begins the pass with LOAD_OP_CLEAR instead
+# of LOAD_OP_LOAD plus vkCmdClearAttachments. On Apple tile GPUs that skips reading the old
+# image into tile memory and skips MoltenVK's clear-quad draw. Render pass compatibility ignores
+# load ops, so existing pipelines and framebuffers are reused unchanged.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """        internal bool PipelineKeyNormalize { get; private set; }
+""",
+    """        internal bool PipelineKeyNormalize { get; private set; }
+        internal bool TileClearLoadOp { get; private set; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """            PipelineKeyNormalize = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_PIPELINE_KEY_NORMALIZE", false);
+""",
+    """            PipelineKeyNormalize = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_PIPELINE_KEY_NORMALIZE", false);
+            TileClearLoadOp = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_TILE_CLEAR", false);
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: tile clear load-op={TileClearLoadOp}{(TileClearLoadOp ? " (full-target clears at render pass start use LOAD_OP_CLEAR)" : "")}.");
+"""
+)
+
+# RenderPassHolder: keep what is needed to build load-op variants of the same pass.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/RenderPassHolder.cs",
+    """            const int MaxAttachments = Constants.MaxRenderTargets + 1;
+
+            AttachmentDescription[] attachmentDescs = null;
+
+            SubpassDescription subpass = new()
+            {
+                PipelineBindPoint = PipelineBindPoint.Graphics,
+            };
+""",
+    """            const int MaxAttachments = Constants.MaxRenderTargets + 1;
+
+            if (fb != null && fb.AttachmentsCount != 0)
+            {
+                _variantFormats = new Format[fb.AttachmentsCount];
+                _variantSamples = new SampleCountFlags[fb.AttachmentsCount];
+
+                for (int i = 0; i < fb.AttachmentsCount; i++)
+                {
+                    _variantFormats[i] = fb.AttachmentFormats[i];
+                    _variantSamples[i] = TextureStorage.ConvertToSampleCountFlags(gd.Capabilities.SupportedSampleCounts, fb.AttachmentSamples[i]);
+                }
+
+                _variantColorBindIndices = new int[Math.Min(fb.ColorAttachmentsCount, MaxAttachments - 1)];
+
+                for (int i = 0; i < _variantColorBindIndices.Length; i++)
+                {
+                    _variantColorBindIndices[i] = fb.AttachmentIndices[i];
+                }
+
+                _variantMaxColorIndex = fb.ColorAttachmentsCount != 0 ? fb.MaxColorAttachmentIndex : -1;
+                _variantHasDepthStencil = fb.HasDepthStencil;
+            }
+
+            AttachmentDescription[] attachmentDescs = null;
+
+            SubpassDescription subpass = new()
+            {
+                PipelineBindPoint = PipelineBindPoint.Graphics,
+            };
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/RenderPassHolder.cs",
+    """        private readonly List<ForcedFence> _forcedFences;
+""",
+    """        private readonly List<ForcedFence> _forcedFences;
+
+        private readonly Format[] _variantFormats;
+        private readonly SampleCountFlags[] _variantSamples;
+        private readonly int[] _variantColorBindIndices;
+        private readonly int _variantMaxColorIndex = -1;
+        private readonly bool _variantHasDepthStencil;
+        private Dictionary<uint, Auto<DisposableRenderPass>> _clearVariants;
+
+        /// <summary>Stencil aspect bit in a clear mask; other bits are attachment indices.</summary>
+        public const uint ClearMaskStencil = 1u << 31;
+
+        /// <summary>
+        /// Gets a render pass compatible with this one whose attachments in <paramref name="clearMask"/>
+        /// use LOAD_OP_CLEAR instead of LOAD_OP_LOAD.
+        /// </summary>
+        public unsafe Auto<DisposableRenderPass> GetClearRenderPass(VulkanRenderer gd, Device device, uint clearMask)
+        {
+            if (_variantFormats == null || clearMask == 0)
+            {
+                return null;
+            }
+
+            _clearVariants ??= new Dictionary<uint, Auto<DisposableRenderPass>>();
+
+            if (_clearVariants.TryGetValue(clearMask, out Auto<DisposableRenderPass> existing))
+            {
+                return existing;
+            }
+
+            const int MaxAttachments = Constants.MaxRenderTargets + 1;
+
+            int count = _variantFormats.Length;
+            AttachmentDescription* descs = stackalloc AttachmentDescription[MaxAttachments];
+            AttachmentReference* references = stackalloc AttachmentReference[MaxAttachments];
+
+            for (int i = 0; i < count; i++)
+            {
+                bool isDepthStencil = _variantHasDepthStencil && i == count - 1;
+                AttachmentLoadOp loadOp = (clearMask & (1u << i)) != 0 ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load;
+                AttachmentLoadOp stencilLoadOp = isDepthStencil && (clearMask & ClearMaskStencil) != 0 ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load;
+
+                descs[i] = new AttachmentDescription(
+                    0,
+                    _variantFormats[i],
+                    _variantSamples[i],
+                    loadOp,
+                    AttachmentStoreOp.Store,
+                    stencilLoadOp,
+                    AttachmentStoreOp.Store,
+                    ImageLayout.General,
+                    ImageLayout.General);
+            }
+
+            SubpassDescription subpass = new()
+            {
+                PipelineBindPoint = PipelineBindPoint.Graphics,
+            };
+
+            if (_variantColorBindIndices.Length != 0)
+            {
+                subpass.ColorAttachmentCount = (uint)_variantMaxColorIndex + 1;
+                subpass.PColorAttachments = &references[0];
+
+                for (int i = 0; i <= _variantMaxColorIndex; i++)
+                {
+                    references[i] = new AttachmentReference(Vk.AttachmentUnused, ImageLayout.Undefined);
+                }
+
+                for (int i = 0; i < _variantColorBindIndices.Length; i++)
+                {
+                    references[_variantColorBindIndices[i]] = new AttachmentReference((uint)i, ImageLayout.General);
+                }
+            }
+
+            if (_variantHasDepthStencil)
+            {
+                subpass.PDepthStencilAttachment = &references[MaxAttachments - 1];
+                *subpass.PDepthStencilAttachment = new AttachmentReference((uint)count - 1, ImageLayout.General);
+            }
+
+            SubpassDependency subpassDependency = PipelineConverter.CreateSubpassDependency(gd);
+
+            RenderPassCreateInfo renderPassCreateInfo = new()
+            {
+                SType = StructureType.RenderPassCreateInfo,
+                PAttachments = descs,
+                AttachmentCount = (uint)count,
+                PSubpasses = &subpass,
+                SubpassCount = 1,
+                PDependencies = &subpassDependency,
+                DependencyCount = 1,
+            };
+
+            Auto<DisposableRenderPass> result = null;
+
+            if (gd.Api.CreateRenderPass(device, in renderPassCreateInfo, null, out RenderPass renderPass) == Result.Success)
+            {
+                result = new Auto<DisposableRenderPass>(new DisposableRenderPass(gd.Api, device, renderPass));
+            }
+
+            _clearVariants[clearMask] = result;
+
+            return result;
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/RenderPassHolder.cs",
+    """            // Dispose render pass.
+
+            _renderPass.Dispose();
+""",
+    """            // Dispose render pass.
+
+            _renderPass.Dispose();
+
+            if (_clearVariants != null)
+            {
+                foreach (Auto<DisposableRenderPass> variant in _clearVariants.Values)
+                {
+                    variant?.Dispose();
+                }
+
+                _clearVariants = null;
+            }
+"""
+)
+
+# PipelineBase: use the clear variant when a clear covers the whole target and no pass is open.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """            Gd.Barriers.Flush(Cbs, RenderPassActive, _rpHolder, EndRenderPassDelegate);
+
+            BeginRenderPass();
+
+            ClearValue clearValue = new(new ClearColorValue(color.Red, color.Green, color.Blue, color.Alpha));
+            ClearAttachment attachment = new(ImageAspectFlags.ColorBit, (uint)index, clearValue);
+            ClearRect clearRect = FramebufferParams.GetClearRect(ClearScissor, layer, layerCount);
+
+            Gd.Api.CmdClearAttachments(CommandBuffer, 1, &attachment, 1, &clearRect);
+""",
+    """            Gd.Barriers.Flush(Cbs, RenderPassActive, _rpHolder, EndRenderPassDelegate);
+
+            ClearValue clearValue = new(new ClearColorValue(color.Red, color.Green, color.Blue, color.Alpha));
+            ClearRect clearRect = FramebufferParams.GetClearRect(ClearScissor, layer, layerCount);
+
+            if (Gd.TileClearLoadOp && TryBeginTileClearPass(GetColorAttachmentSlot(index), 0, clearValue, clearRect))
+            {
+                return;
+            }
+
+            BeginRenderPass();
+
+            ClearAttachment attachment = new(ImageAspectFlags.ColorBit, (uint)index, clearValue);
+
+            Gd.Api.CmdClearAttachments(CommandBuffer, 1, &attachment, 1, &clearRect);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """            Gd.Barriers.Flush(Cbs, RenderPassActive, _rpHolder, EndRenderPassDelegate);
+
+            BeginRenderPass();
+
+            ClearAttachment attachment = new(flags, 0, clearValue);
+            ClearRect clearRect = FramebufferParams.GetClearRect(ClearScissor, layer, layerCount);
+
+            Gd.Api.CmdClearAttachments(CommandBuffer, 1, &attachment, 1, &clearRect);
+        }
+""",
+    """            Gd.Barriers.Flush(Cbs, RenderPassActive, _rpHolder, EndRenderPassDelegate);
+
+            ClearRect clearRect = FramebufferParams.GetClearRect(ClearScissor, layer, layerCount);
+
+            if (Gd.TileClearLoadOp)
+            {
+                int dsSlot = FramebufferParams.AttachmentsCount - 1;
+                uint extraMask = (flags & ImageAspectFlags.StencilBit) != 0 ? RenderPassHolder.ClearMaskStencil : 0;
+
+                if (TryBeginTileClearPass((flags & ImageAspectFlags.DepthBit) != 0 ? dsSlot : -1, extraMask, clearValue, clearRect, dsSlot))
+                {
+                    return;
+                }
+            }
+
+            BeginRenderPass();
+
+            ClearAttachment attachment = new(flags, 0, clearValue);
+
+            Gd.Api.CmdClearAttachments(CommandBuffer, 1, &attachment, 1, &clearRect);
+        }
+
+        private static long _tileClearPasses;
+        private static long _tileClearFallbacks;
+        private static long _tileClearReportTicks;
+
+        private int GetColorAttachmentSlot(int bindIndex)
+        {
+            for (int i = 0; i < FramebufferParams.ColorAttachmentsCount; i++)
+            {
+                if (FramebufferParams.AttachmentIndices[i] == bindIndex)
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
+        /// <summary>
+        /// Begins the render pass with LOAD_OP_CLEAR for one attachment when no pass is open and the
+        /// clear covers the whole framebuffer. Returns false to fall back to vkCmdClearAttachments.
+        /// </summary>
+        private unsafe bool TryBeginTileClearPass(int slot, uint extraMask, ClearValue clearValue, ClearRect clearRect, int valueSlot = -1)
+        {
+            if (valueSlot < 0)
+            {
+                valueSlot = slot;
+            }
+
+            bool fullTarget = clearRect.Rect.Offset.X == 0 &&
+                clearRect.Rect.Offset.Y == 0 &&
+                clearRect.Rect.Extent.Width == FramebufferParams.Width &&
+                clearRect.Rect.Extent.Height == FramebufferParams.Height &&
+                clearRect.BaseArrayLayer == 0 &&
+                clearRect.LayerCount == FramebufferParams.Layers;
+
+            uint mask = extraMask | (slot >= 0 ? 1u << slot : 0u);
+
+            Auto<DisposableRenderPass> clearPass = null;
+
+            if (!RenderPassActive &&
+                fullTarget &&
+                valueSlot >= 0 &&
+                mask != 0 &&
+                _rpHolder != null &&
+                _rpHolder != _nullRenderPass &&
+                _framebuffer != null)
+            {
+                clearPass = _rpHolder.GetClearRenderPass(Gd, Device, mask);
+            }
+
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            if (_tileClearReportTicks == 0)
+            {
+                _tileClearReportTicks = now;
+            }
+            else if (now - _tileClearReportTicks >= 30 * System.Diagnostics.Stopwatch.Frequency)
+            {
+                Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: tile clears over 30 s: {_tileClearPasses} as LOAD_OP_CLEAR, {_tileClearFallbacks} as clear commands (partial, mid-pass or masked).");
+                _tileClearPasses = 0;
+                _tileClearFallbacks = 0;
+                _tileClearReportTicks = now;
+            }
+
+            if (clearPass == null)
+            {
+                _tileClearFallbacks++;
+                return false;
+            }
+
+            FramebufferParams.InsertLoadOpBarriers(Gd, Cbs);
+
+            ClearValue* clearValues = stackalloc ClearValue[Constants.MaxRenderTargets + 1];
+
+            for (int i = 0; i <= valueSlot; i++)
+            {
+                clearValues[i] = i == valueSlot ? clearValue : new ClearValue();
+            }
+
+            Rect2D renderArea = new(null, new Extent2D(FramebufferParams.Width, FramebufferParams.Height));
+
+            RenderPassBeginInfo renderPassBeginInfo = new()
+            {
+                SType = StructureType.RenderPassBeginInfo,
+                RenderPass = clearPass.Get(Cbs).Value,
+                Framebuffer = _framebuffer.Get(Cbs).Value,
+                RenderArea = renderArea,
+                PClearValues = clearValues,
+                ClearValueCount = (uint)valueSlot + 1,
+            };
+
+            Gd.Api.CmdBeginRenderPass(CommandBuffer, in renderPassBeginInfo, SubpassContents.Inline);
+            RenderPassActive = true;
+            _tileClearPasses++;
+
+            return true;
+        }
+"""
+)
+add_experimental_toggle(
+    "MELONX_TILE_CLEAR",
+    "experimentalTileClear",
+    "Tile Clear Load-Op",
+    "square.dashed",
+    "Experimental: when a game clears a whole screen buffer at the start of a pass, the iPad GPU clears it in tile memory instead of first loading the old image and then drawing over it. Saves memory bandwidth every frame. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/RenderPassHolder.cs", "public unsafe Auto<DisposableRenderPass> GetClearRenderPass(VulkanRenderer gd, Device device, uint clearMask)")
