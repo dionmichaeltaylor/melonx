@@ -13095,3 +13095,179 @@ replace_once(
 )
 assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "DOTNET_GCConserveMemory")
 assert_contains("src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs", "conserve-memory=")
+
+
+# 3.0: Console Home is the main view (requested; replaces the "Console Home" toggle).
+# The console-style home screen now always shows on the iPad when no game runs, and on the TV over
+# HDMI. Settings and Library still open the regular tabs, and the floating Home button or the
+# controller's Home/guide button brings the console back; it also comes back on its own after a game.
+# Console Home Sounds stays a toggle but is on by default. The sounds now recover on their own: iOS
+# stops the audio engine on an HDMI route change, a call or leaving the app, and the ambient pad used
+# to stay silent until the setting changed; the console now restarts the engine within a second.
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """    func open(_ tab: Tab) {
+        requestedTab = tab
+        iPadConsoleHidden = true
+    }
+}
+""",
+    """    /// True while the iPad host is on screen, i.e. no game is running.
+    var hostActive = false
+
+    func open(_ tab: Tab) {
+        requestedTab = tab
+        iPadConsoleHidden = true
+    }
+
+    /// The controller's Home/guide button: brings the console back over Settings or Library.
+    /// Returns true when it did, so the press is not also handled as "back".
+    func handleGuideButton() -> Bool {
+        guard hostActive, iPadConsoleHidden else { return false }
+
+        iPadConsoleHidden = false
+        ConsoleHomeAudio.shared.play(.back)
+        NSLog("%@", "DIAGNOSTICS: console home brought back with the controller's Home button.")
+
+        return true
+    }
+}
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """    var body: some View {
+        Group {
+            if (settings.experimentalConsoleHome(false).value as Bool) {
+                if bridge.iPadConsoleHidden {""",
+    """    var body: some View {
+        Group {
+            if true {
+                if bridge.iPadConsoleHidden {""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """        .onReceive(bridge.$requestedTab) { tab in
+            guard let tab else { return }
+
+            selectedTab = tab
+            bridge.requestedTab = nil
+        }
+""",
+    """        .onReceive(bridge.$requestedTab) { tab in
+            guard let tab else { return }
+
+            selectedTab = tab
+            bridge.requestedTab = nil
+        }
+        .onAppear {
+            // Back from a game (or app start): show the console again.
+            bridge.hostActive = true
+            bridge.iPadConsoleHidden = false
+        }
+        .onDisappear {
+            bridge.hostActive = false
+        }
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/AirplayView.swift",
+    """            if (nativeSettingsManager.experimentalConsoleHome(false).value as Bool) {
+                ConsoleHomeView(isExternal: true)""",
+    """            if true {
+                ConsoleHomeView(isExternal: true)""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/Controllers/Menu/MenuNavigator.swift",
+    """        case .button(let button):
+""",
+    """        case .button(let button):
+            if button == .guide && ConsoleHomeBridge.shared.handleGuideButton() {
+                return
+            }
+
+""",
+)
+# Settings: the Console Home switch goes; Console Home Sounds defaults to on.
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Console Home", icon: "square.grid.2x2",
+                                isOn: nativeSettingsManager.experimentalConsoleHome(false).projectedValue,
+                                info: "Replaces the library with a console-style home screen on the iPad and on the TV: a row of large game tiles, round system buttons, a clock, battery and controller status, and button hints. Use the D-pad or left stick, bumpers, A and B, or touch on the iPad. Settings and Library open from the home screen. Original design. Takes effect immediately.")
+
+""",
+    "",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                                isOn: nativeSettingsManager.experimentalConsoleHomeSounds(false).projectedValue,
+                                info: "Adds original sounds to Console Home: a soft tick when the selection moves, chimes to open and go back, a short arpeggio when a game starts, and a quiet ambient pad while the home screen is showing. All sounds are made in code. They stop before a game starts and play through the TV over HDMI. Needs Console Home on. Takes effect immediately.")""",
+    """                                isOn: nativeSettingsManager.experimentalConsoleHomeSounds(true).projectedValue,
+                                info: "Original sounds for the home screen: a soft tick when the selection moves, chimes to open and go back, a short arpeggio when a game starts, and a quiet ambient pad while the home screen is showing. All sounds are made in code. They stop before a game starts and play through the TV over HDMI. On by default. Takes effect immediately.")""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_CONSOLE_HOME_SOUNDS", (nativeSettingsManager.experimentalConsoleHomeSounds(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_CONSOLE_HOME", (nativeSettingsManager.experimentalConsoleHome(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_CONSOLE_HOME_SOUNDS", (nativeSettingsManager.experimentalConsoleHomeSounds(true).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_CONSOLE_HOME", "1", 1)
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        NSLog("%@", "DIAGNOSTICS: console home \\((nativeSettingsManager.experimentalConsoleHome(false).value as Bool) ? "on" : "off").")
+        NSLog("%@", "DIAGNOSTICS: console home sounds \\((nativeSettingsManager.experimentalConsoleHomeSounds(false).value as Bool) ? "on" : "off").")
+""",
+    """        NSLog("%@", "DIAGNOSTICS: console home on (main view).")
+        NSLog("%@", "DIAGNOSTICS: console home sounds \\((nativeSettingsManager.experimentalConsoleHomeSounds(true).value as Bool) ? "on" : "off").")
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeAudio.swift",
+    """        let value: Bool = NativeSettingsManager.shared.setting(forKey: "experimentalConsoleHomeSounds", default: false).value""",
+    """        let value: Bool = NativeSettingsManager.shared.setting(forKey: "experimentalConsoleHomeSounds", default: true).value""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeAudio.swift",
+    """    func refresh() {
+        let now = enabled
+
+        guard now != lastEnabled else { return }
+
+        lastEnabled = now
+        updateAmbience()
+    }
+""",
+    """    func refresh() {
+        let now = enabled
+
+        if now != lastEnabled {
+            lastEnabled = now
+            updateAmbience()
+            return
+        }
+
+        // iOS stops the engine on route changes (HDMI), interruptions and backgrounding.
+        if now && ambienceHolders > 0 && padBuffer != nil && configured && !engine.isRunning {
+            NSLog("%@", "DIAGNOSTICS: console home sounds restarted after iOS stopped the audio engine.")
+            updateAmbience()
+        }
+    }
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeAudio.swift",
+    """        if !engine.isRunning {
+            do {
+                engine.prepare()""",
+    """        if !engine.isRunning {
+            // Players stopped with the engine; clear their state so they are scheduled again.
+            effects.stop()
+            pad.stop()
+
+            do {
+                engine.prepare()""",
+)
+assert_contains("src/MeloNX/MeloNX/Core/Controllers/Menu/MenuNavigator.swift", "ConsoleHomeBridge.shared.handleGuideButton()")
+assert_absent("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalConsoleHome(false)")
