@@ -9894,3 +9894,222 @@ add_experimental_toggle(
     "Experimental: vertex buffer strides are already set per draw, so pipelines no longer need a separate copy for each stride. The same shader drawn with different vertex layouts reuses one pipeline, which means fewer compiles. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineState.cs", "public void NormalizeVertexStrides(VulkanRenderer gd)")
+
+# Patch 89: Dynamic Primitive Topology (MELONX_DYNAMIC_TOPOLOGY).
+# Topology becomes VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY and the pipeline key keeps only the
+# topology class (points, lines, triangles, patches), so strip, list and fan draws of the same
+# shader share one pipeline. Metal takes the primitive type per draw anyway; MoltenVK only uses
+# the class at pipeline creation (MVKPipeline.mm, v1.4.0).
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """        internal bool VertexStrideNormalize { get; private set; }
+""",
+    """        internal bool VertexStrideNormalize { get; private set; }
+        internal bool DynamicTopology { get; private set; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """            VertexStrideNormalize = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_VERTEX_STRIDE_NORMALIZE", false);
+""",
+    """            VertexStrideNormalize = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_VERTEX_STRIDE_NORMALIZE", false);
+            bool dynamicTopologyRequested = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_DYNAMIC_TOPOLOGY", false);
+            DynamicTopology = dynamicTopologyRequested && ExtendedDynamicStateApi != null;
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: dynamic primitive topology={DynamicTopology}{(dynamicTopologyRequested && !DynamicTopology ? " (requested, but VK_EXT_extended_dynamic_state is unavailable)" : "")}{(DynamicTopology ? " (pipeline keys keep only the topology class)" : "")}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineState.cs",
+    """        private const int MaxDynamicStatesCount = 16;
+""",
+    """        private const int MaxDynamicStatesCount = 20;
+
+        // Id6 bits 16-19 hold the primitive topology.
+        public const ulong TopologyMask = 0xFUL << 16;
+
+        /// <summary>
+        /// Gets the topology used in the pipeline key when topology is dynamic: one per class.
+        /// </summary>
+        public static PrimitiveTopology GetTopologyClass(PrimitiveTopology topology)
+        {
+            return topology switch
+            {
+                PrimitiveTopology.LineList or
+                PrimitiveTopology.LineStrip or
+                PrimitiveTopology.LineListWithAdjacency or
+                PrimitiveTopology.LineStripWithAdjacency => PrimitiveTopology.LineList,
+                PrimitiveTopology.TriangleList or
+                PrimitiveTopology.TriangleStrip or
+                PrimitiveTopology.TriangleFan or
+                PrimitiveTopology.TriangleListWithAdjacency or
+                PrimitiveTopology.TriangleStripWithAdjacency => PrimitiveTopology.TriangleList,
+                _ => topology,
+            };
+        }
+
+        public void NormalizeTopologyClass()
+        {
+            Topology = GetTopologyClass(Topology);
+        }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineState.cs",
+    """                    dynamicStates[dynamicStatesCount++] = DynamicState.StencilOpExt;
+                }
+""",
+    """                    dynamicStates[dynamicStatesCount++] = DynamicState.StencilOpExt;
+                }
+
+                if (gd.DynamicTopology)
+                {
+                    dynamicStates[dynamicStatesCount++] = DynamicState.PrimitiveTopologyExt;
+                }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineConverter.cs",
+    """            if (gd.VertexStrideNormalize)
+            {
+                pipeline.NormalizeVertexStrides(gd);
+            }
+
+            return pipeline;
+""",
+    """            if (gd.VertexStrideNormalize)
+            {
+                pipeline.NormalizeVertexStrides(gd);
+            }
+
+            if (gd.DynamicTopology)
+            {
+                pipeline.NormalizeTopologyClass();
+            }
+
+            return pipeline;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/ShaderCollection.cs",
+    """                    normalized.NormalizeVertexStrides(_gd);
+                    key = normalized.Internal;
+                }
+""",
+    """                    normalized.NormalizeVertexStrides(_gd);
+                    key = normalized.Internal;
+                }
+
+                if (_gd.DynamicTopology)
+                {
+                    PipelineState normalized = default;
+                    normalized.Internal = key;
+                    normalized.NormalizeTopologyClass();
+                    key = normalized.Internal;
+                }
+"""
+)
+
+# Dynamic state tracking and replay.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """        private ulong _fixedFunctionBits;
+""",
+    """        private ulong _fixedFunctionBits;
+        private PrimitiveTopology _topology;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """            FixedFunction = 1 << 6,
+            All = Blend | DepthBias | Scissor | Stencil | Viewport | FeedbackLoop | FixedFunction,
+""",
+    """            FixedFunction = 1 << 6,
+            Topology = 1 << 7,
+            All = Blend | DepthBias | Scissor | Stencil | Viewport | FeedbackLoop | FixedFunction | Topology,
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """        public void SetFeedbackLoop(FeedbackLoopAspects aspects)
+        {
+""",
+    """        public void SetTopology(PrimitiveTopology topology)
+        {
+            if (_topology == topology)
+            {
+                return;
+            }
+
+            _topology = topology;
+            _dirty |= DirtyFlags.Topology;
+        }
+
+        public void SetFeedbackLoop(FeedbackLoopAspects aspects)
+        {
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs",
+    """            if ((_dirty & DirtyFlags.FixedFunction) == DirtyFlags.FixedFunction && gd.DynamicFixedFunction)
+            {
+                RecordFixedFunction(gd.ExtendedDynamicStateApi, commandBuffer);
+            }
+""",
+    """            if ((_dirty & DirtyFlags.FixedFunction) == DirtyFlags.FixedFunction && gd.DynamicFixedFunction)
+            {
+                RecordFixedFunction(gd.ExtendedDynamicStateApi, commandBuffer);
+            }
+
+            if ((_dirty & DirtyFlags.Topology) == DirtyFlags.Topology && gd.DynamicTopology)
+            {
+                gd.ExtendedDynamicStateApi.CmdSetPrimitiveTopology(commandBuffer, _topology);
+            }
+"""
+)
+
+# Draw path: the real topology goes to dynamic state; the key uses its class.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """            if (Gd.DynamicFixedFunction)
+            {
+                DynamicState.SetFixedFunction(_newState.Internal.Id6);
+            }
+""",
+    """            if (Gd.DynamicFixedFunction)
+            {
+                DynamicState.SetFixedFunction(_newState.Internal.Id6);
+            }
+
+            if (Gd.DynamicTopology)
+            {
+                DynamicState.SetTopology(_newState.HasTessellationControlShader ? Silk.NET.Vulkan.PrimitiveTopology.PatchList : _newState.Topology);
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """                if (Gd.DynamicFixedFunction)
+                {
+                    _newState.Internal.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+                }
+""",
+    """                if (Gd.DynamicFixedFunction)
+                {
+                    _newState.Internal.Id6 &= ~PipelineState.DynamicFixedFunctionMask;
+                }
+
+                if (Gd.DynamicTopology)
+                {
+                    // Restored with the rest of Id6 below.
+                    _newState.NormalizeTopologyClass();
+                }
+"""
+)
+add_experimental_toggle(
+    "MELONX_DYNAMIC_TOPOLOGY",
+    "experimentalDynamicTopology",
+    "Dynamic Primitive Topology",
+    "triangle",
+    "Experimental: sets the primitive type (strips, lists, fans) per draw, so the same shader drawn as triangle strips and triangle lists shares one pipeline instead of two. Fewer pipelines to compile. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs", "gd.ExtendedDynamicStateApi.CmdSetPrimitiveTopology(commandBuffer, _topology);")
