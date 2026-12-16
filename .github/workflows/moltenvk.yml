@@ -71,7 +71,16 @@ jobs:
           if [ -d External/build/Release ]; then
             echo "Dependencies restored from cache."
           else
-            ./fetchDependencies --ios
+            # Verbose, logged to a file: in quiet mode a failed dependency build prints only "BUILD FAILED".
+            if ! ./fetchDependencies --ios -v > "$RUNNER_TEMP/dependencies-build.log" 2>&1; then
+              echo "::group::Dependency build errors"
+              grep -nE "error:|: error|fatal error|\*\* BUILD FAILED|The following build commands failed" "$RUNNER_TEMP/dependencies-build.log" | head -n 80 || true
+              echo "::endgroup::"
+              echo "Last 80 lines of the dependency build log:"
+              tail -n 80 "$RUNNER_TEMP/dependencies-build.log"
+              exit 1
+            fi
+            tail -n 5 "$RUNNER_TEMP/dependencies-build.log"
           fi
 
       - name: Build MoltenVK
