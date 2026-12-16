@@ -12626,3 +12626,146 @@ add_experimental_toggle(
     "Experimental: for Compressible Textures. Texture formats that Age of Calamity and Breath of the Wild were seen using in another format or writing from shaders are never compressed in any game, even on a first session, so no effect looks wrong while the game is still learning. Less is compressed. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/TextureCompression.cs", "if (OnSafeList(format))")
+
+
+# Patch 99: GC Pause Log (MELONX_GC_PAUSE_LOG, default off).
+# Build 138 logs show 0.4-1.5 s of total GC pause per minute and a 3.2 s AoC freeze with no slow
+# compile logged at that moment; the 60 s GC summary cannot say whether one long pause caused it.
+# With the toggle on, a background thread checks the last ephemeral, full blocking and background GC
+# every 100 ms (GC.GetGCMemoryInfo) and logs each one that paused the game for 25 ms or more, with its
+# generation, whether it compacted, and the heap size. The 60 s summary also gains the longest pause.
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/GcLatency.cs",
+    """        private static double _lastPauseMs;
+""",
+    """        private static double _lastPauseMs;
+
+        private const double PauseLogThresholdMs = 25;
+        private static Thread _pauseThread;
+        private static double _longestPauseMs;
+        private static int _longestPauseGeneration;
+        private static int _loggedPauses;
+
+        private static void StartPauseLog()
+        {
+            if (_pauseThread != null)
+            {
+                return;
+            }
+
+            _pauseThread = new Thread(PauseLogLoop)
+            {
+                IsBackground = true,
+                Name = "GC Pause Log",
+                Priority = ThreadPriority.BelowNormal,
+            };
+            _pauseThread.Start();
+        }
+
+        private static void PauseLogLoop()
+        {
+            GCKind[] kinds = [GCKind.Ephemeral, GCKind.FullBlocking, GCKind.Background];
+            long[] lastIndex = new long[kinds.Length];
+
+            for (int index = 0; index < kinds.Length; index++)
+            {
+                lastIndex[index] = GC.GetGCMemoryInfo(kinds[index]).Index;
+            }
+
+            while (true)
+            {
+                Thread.Sleep(100);
+
+                for (int index = 0; index < kinds.Length; index++)
+                {
+                    GCMemoryInfo info = GC.GetGCMemoryInfo(kinds[index]);
+
+                    if (info.Index == lastIndex[index])
+                    {
+                        continue;
+                    }
+
+                    lastIndex[index] = info.Index;
+
+                    double pauseMs = 0;
+
+                    foreach (TimeSpan pause in info.PauseDurations)
+                    {
+                        pauseMs += pause.TotalMilliseconds;
+                    }
+
+                    lock (_lock)
+                    {
+                        if (pauseMs > _longestPauseMs)
+                        {
+                            _longestPauseMs = pauseMs;
+                            _longestPauseGeneration = info.Generation;
+                        }
+                    }
+
+                    if (pauseMs >= PauseLogThresholdMs)
+                    {
+                        Interlocked.Increment(ref _loggedPauses);
+                        Logger.Notice.Print(
+                            LogClass.Cpu,
+                            $"DIAGNOSTICS: GC pause {pauseMs:F0} ms (gen{info.Generation} {kinds[index]}, compacted={info.Compacted}, concurrent={info.Concurrent}, heap {info.HeapSizeBytes / 1048576.0:F0} MiB, promoted {info.PromotedBytes / 1048576.0:F0} MiB).");
+                    }
+                }
+            }
+        }
+""",
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/GcLatency.cs",
+    """                if (_timer == null)
+                {
+""",
+    """                if (Environment.GetEnvironmentVariable("MELONX_GC_PAUSE_LOG") == "1")
+                {
+                    StartPauseLog();
+                }
+
+                if (_timer == null)
+                {
+""",
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/GcLatency.cs",
+    """            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: low-latency GC={enabled}; latency mode now""",
+    """            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: GC pause log={_pauseThread != null}{(_pauseThread != null ? $" (each pause of {PauseLogThresholdMs:F0} ms or more)" : "")}.");
+            Logger.Notice.Print(LogClass.Cpu, $"DIAGNOSTICS: low-latency GC={enabled}; latency mode now""",
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/GcLatency.cs",
+    """            double pauseMs = GC.GetTotalPauseDuration().TotalMilliseconds;
+
+            Logger.Notice.Print(
+                LogClass.Cpu,
+                $"DIAGNOSTICS: GC over 60 s gen0={gen0 - _lastGen0}, gen1={gen1 - _lastGen1}, gen2={gen2 - _lastGen2}, pause={pauseMs - _lastPauseMs:F0} ms, heap={GC.GetTotalMemory(false) / 1048576.0:F0} MiB, mode={GCSettings.LatencyMode}.");
+""",
+    """            double pauseMs = GC.GetTotalPauseDuration().TotalMilliseconds;
+            string longest = "";
+
+            if (_pauseThread != null)
+            {
+                lock (_lock)
+                {
+                    longest = $", longest pause {_longestPauseMs:F0} ms (gen{_longestPauseGeneration}), {Interlocked.Exchange(ref _loggedPauses, 0)} pauses of {PauseLogThresholdMs:F0} ms or more";
+                    _longestPauseMs = 0;
+                    _longestPauseGeneration = 0;
+                }
+            }
+
+            Logger.Notice.Print(
+                LogClass.Cpu,
+                $"DIAGNOSTICS: GC over 60 s gen0={gen0 - _lastGen0}, gen1={gen1 - _lastGen1}, gen2={gen2 - _lastGen2}, pause={pauseMs - _lastPauseMs:F0} ms, heap={GC.GetTotalMemory(false) / 1048576.0:F0} MiB, mode={GCSettings.LatencyMode}{longest}.");
+""",
+)
+add_experimental_toggle(
+    "MELONX_GC_PAUSE_LOG",
+    "experimentalGcPauseLog",
+    "GC Pause Log",
+    "trash.circle",
+    "Diagnostics: logs every .NET garbage-collection pause of 25 ms or more, and the longest pause each minute, to find out whether memory clean-up causes the remaining freezes. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Cpu/LightningJit/GcLatency.cs", "DIAGNOSTICS: GC pause {pauseMs:F0} ms")
