@@ -10419,3 +10419,121 @@ add_experimental_toggle(
     "Experimental: also sets depth bias on/off and depth clamp per draw, using two more Vulkan extensions that MoltenVK supports, so shadow and decal passes reuse pipelines instead of compiling extra copies. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineDynamicState.cs", "gd.ExtendedDynamicState3Api.CmdSetDepthClampEnable(commandBuffer, (_extraBits & PipelineState.DepthClampEnableBit) != 0);")
+
+# Patch 91: Pass-Preserving Flush (MELONX_TBDR_FLUSH).
+# In fast-flush mode, Ryujinx submits command buffers every 1.5 ms of draws, which ends the
+# current render pass mid-way. On a tile GPU every split stores all attachments to memory and
+# loads them back. Draw-triggered flushes are deferred while a render pass is open (up to 8 ms),
+# so they happen at the next pass boundary instead.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """        internal bool DynamicDepthClampEnable { get; private set; }
+""",
+    """        internal bool DynamicDepthClampEnable { get; private set; }
+        internal bool PassPreservingFlush { get; private set; }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: dynamic depth bias enable={DynamicDepthBiasEnable}, dynamic depth clamp={DynamicDepthClampEnable}.");
+""",
+    """            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: dynamic depth bias enable={DynamicDepthBiasEnable}, dynamic depth clamp={DynamicDepthClampEnable}.");
+            PassPreservingFlush = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_TBDR_FLUSH", false);
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: pass-preserving flush={PassPreservingFlush}{(PassPreservingFlush ? " (draw flushes wait for the render pass to end, up to 8 ms)" : "")}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """            if (AutoFlush.ShouldFlushDraw(DrawCount))
+            {
+                Gd.FlushAllCommands();
+            }
+""",
+    """            if (AutoFlush.ShouldFlushDraw(DrawCount))
+            {
+                if (ShouldDeferDrawFlush())
+                {
+                    _deferredDrawFlushes++;
+                }
+                else
+                {
+                    Gd.FlushAllCommands();
+                }
+            }
+            else if (!RenderPassActive)
+            {
+                _drawFlushDeferStart = 0;
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineBase.cs",
+    """        private int GetColorAttachmentSlot(int bindIndex)
+        {
+""",
+    """        private static readonly long _maxDrawFlushDefer = System.Diagnostics.Stopwatch.Frequency / 125; // 8 ms
+        private long _drawFlushDeferStart;
+        private long _deferredDrawFlushes;
+        private long _forcedDrawFlushes;
+        private long _boundaryDrawFlushes;
+        private long _drawFlushReportTicks;
+
+        /// <summary>
+        /// Returns true when a draw-triggered flush should wait for the open render pass to end.
+        /// </summary>
+        private bool ShouldDeferDrawFlush()
+        {
+            if (!Gd.PassPreservingFlush)
+            {
+                return false;
+            }
+
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            if (_drawFlushReportTicks == 0)
+            {
+                _drawFlushReportTicks = now;
+            }
+            else if (now - _drawFlushReportTicks >= 30 * System.Diagnostics.Stopwatch.Frequency)
+            {
+                Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: draw flushes over 30 s: {_boundaryDrawFlushes} at a pass boundary, {_forcedDrawFlushes} mid-pass after 8 ms, {_deferredDrawFlushes} deferred draw checks.");
+                _boundaryDrawFlushes = 0;
+                _forcedDrawFlushes = 0;
+                _deferredDrawFlushes = 0;
+                _drawFlushReportTicks = now;
+            }
+
+            if (!RenderPassActive)
+            {
+                _drawFlushDeferStart = 0;
+                _boundaryDrawFlushes++;
+                return false;
+            }
+
+            if (_drawFlushDeferStart == 0)
+            {
+                _drawFlushDeferStart = now;
+            }
+
+            if (now - _drawFlushDeferStart < _maxDrawFlushDefer)
+            {
+                return true;
+            }
+
+            _drawFlushDeferStart = 0;
+            _forcedDrawFlushes++;
+            return false;
+        }
+
+        private int GetColorAttachmentSlot(int bindIndex)
+        {
+"""
+)
+add_experimental_toggle(
+    "MELONX_TBDR_FLUSH",
+    "experimentalTbdrFlush",
+    "Pass-Preserving Flush",
+    "rectangle.split.2x1",
+    "Experimental: when the emulator sends GPU work early to cut waiting, it now waits for the current render pass to finish (at most 8 ms) instead of splitting it. On the iPad GPU each split writes every screen buffer out to memory and reads it back. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineBase.cs", "private bool ShouldDeferDrawFlush()")
