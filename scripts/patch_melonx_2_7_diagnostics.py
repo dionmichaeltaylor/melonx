@@ -13271,3 +13271,53 @@ replace_once(
 )
 assert_contains("src/MeloNX/MeloNX/Core/Controllers/Menu/MenuNavigator.swift", "ConsoleHomeBridge.shared.handleGuideButton()")
 assert_absent("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalConsoleHome(false)")
+
+
+# Patch 104: Fine Resolution Steps (MELONX_ADAPTIVE_FINE_STEPS, default off). 3.0 docked 1080p work.
+# BOTW and AoC render at most 900p docked, so a 1080p TV wants exactly 1.2x. Adaptive Resolution
+# stepped 1.0x -> 1.25x (1125p, 56% more pixels), which the build 138-140 logs show costs the frame
+# rate (27.5 and 24.8 fps) and then blocks rises for 180 s. With the toggle on it steps 0.1x at a time:
+# 1.1x (1.21x the pixels) and then 1.2x (1080p from 900p, 1.44x), each checked for 30 fps before the
+# next, and drops back 0.1x at a time. Scales are rounded to 0.1x so repeated steps cannot drift.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """        private const float Step = 0.25f;
+""",
+    """        private static float Step = 0.25f;
+        private static bool _fineSteps;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """            _boost = Environment.GetEnvironmentVariable("MELONX_RESOLUTION_BOOST") == "1";
+""",
+    """            _boost = Environment.GetEnvironmentVariable("MELONX_RESOLUTION_BOOST") == "1";
+            _fineSteps = Environment.GetEnvironmentVariable("MELONX_ADAPTIVE_FINE_STEPS") == "1";
+            Step = _fineSteps ? 0.1f : 0.25f;
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: fine resolution steps={_fineSteps}{(_fineSteps ? " (0.1x steps; 1.2x is 1080p for 900p docked games)" : "")}.");
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """        private static void Apply(float scale, long now, string reason)
+        {
+            float previous = _appliedScale;
+""",
+    """        private static void Apply(float scale, long now, string reason)
+        {
+            if (_fineSteps)
+            {
+                scale = MathF.Round(scale * 10f) / 10f;
+            }
+
+            float previous = _appliedScale;
+""",
+)
+add_experimental_toggle(
+    "MELONX_ADAPTIVE_FINE_STEPS",
+    "experimentalAdaptiveFineSteps",
+    "Fine Resolution Steps",
+    "dial.low",
+    "Experimental: for Adaptive Resolution. Changes the resolution 0.1x at a time instead of 0.25x, so it can settle at 1.1x or 1.2x instead of jumping to 1.25x and losing frame rate. 1.2x is 1080p for games that render 900p docked, like Breath of the Wild. Set Resolution Scale to the highest you want to allow. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs", "Step = _fineSteps ? 0.1f : 0.25f;")
