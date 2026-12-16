@@ -12373,3 +12373,177 @@ add_experimental_toggle(
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/TextureStorage.cs", "imageCreateInfo.PNext = &compressibleFormatList;")
 assert_contains("src/Ryujinx.Graphics.Vulkan/TextureView.cs", "TextureCompression.NoteFallback(storage.VkFormat, format);")
+
+
+# Patch 97: Demand-First Compiles (MELONX_DEMAND_FIRST_COMPILES, default off).
+# Build 138 logs (AoC and BOTW) showed 1-2 s freezes where a pipeline the game was waiting on sat
+# behind speculative work: speculative baseline compiles took 363 -> 500 -> 660 -> 857 -> 985 ->
+# 1198 ms while the game waited 1737 ms for one shader ("all shards busy"), and in BOTW 343 -> 518
+# -> 1475 ms while it waited 956 ms. Every compile also goes through the same Metal compiler service
+# and pipeline-cache shards, so speculative jobs slow demanded ones even on separate lanes. With the
+# toggle on, after loading, the general (speculative) compile workers take no new work while any
+# compile the game is waiting on is queued or running, in either the shader or the pipeline queue.
+# They resume as soon as the last demanded job finishes. Loading-time work and demanded work are
+# unchanged, and a speculative job already running is never stopped.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """        public static bool PrebuildAllTargetsEnabled { get; private set; }
+""",
+    """        public static bool PrebuildAllTargetsEnabled { get; private set; }
+        public static bool DemandFirstEnabled { get; private set; }
+
+        // Demanded compiles queued or running, across the shader and pipeline queues.
+        private static int _demandedInFlight;
+        private static int _demandFirstHolding;
+        private static long _demandFirstHolds;
+
+        private static void NoteDemandFirstHold()
+        {
+            if (Interlocked.Exchange(ref _demandFirstHolding, 1) != 0)
+            {
+                return;
+            }
+
+            long holds = Interlocked.Increment(ref _demandFirstHolds);
+
+            if (holds == 1 || (holds & 63) == 0)
+            {
+                Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: demand-first compiles held speculative work back {holds} times so far while the game waited on a shader or pipeline.");
+            }
+        }
+
+        private static void AddDemandedInFlight()
+        {
+            Interlocked.Increment(ref _demandedInFlight);
+        }
+
+        /// <summary>
+        /// Returns true when no demanded compile is left anywhere.
+        /// </summary>
+        private static bool RemoveDemandedInFlight()
+        {
+            if (Interlocked.Decrement(ref _demandedInFlight) > 0)
+            {
+                return false;
+            }
+
+            Interlocked.Exchange(ref _demandFirstHolding, 0);
+
+            return true;
+        }
+
+        private static bool DemandFirstHoldsSpeculativeWork =>
+            DemandFirstEnabled && !_loadingPhase && Volatile.Read(ref _demandedInFlight) > 0;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """            PrebuildAllTargetsEnabled = ExperimentalFlag("MELONX_PREBUILD_ALL_TARGETS", false);
+""",
+    """            PrebuildAllTargetsEnabled = ExperimentalFlag("MELONX_PREBUILD_ALL_TARGETS", false);
+            DemandFirstEnabled = ExperimentalFlag("MELONX_DEMAND_FIRST_COMPILES", false);
+            Interlocked.Exchange(ref _demandedInFlight, 0);
+            Interlocked.Exchange(ref _demandFirstHolding, 0);
+            Interlocked.Exchange(ref _demandFirstHolds, 0);
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: demand-first compiles={DemandFirstEnabled}{(DemandFirstEnabled ? " (after loading, speculative compiles wait while the game waits on a compile)" : "")}.");
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                public Thread Runner { get; set; }
+""",
+    """                public Thread Runner { get; set; }
+                public bool CountedDemand { get; set; }
+""",
+)
+# A queued job promoted to demanded goes through Enqueue; a running one is counted here.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                        item.Demanded = true;
+                        RaiseToNormal(item.Runner);
+""",
+    """                        item.Demanded = true;
+                        RaiseToNormal(item.Runner);
+
+                        if (DemandFirstEnabled && !item.CountedDemand)
+                        {
+                            item.CountedDemand = true;
+                            AddDemandedInFlight();
+                        }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                item.Demanded = demanded;
+                item.EnqueuedTimestamp = Stopwatch.GetTimestamp();
+""",
+    """                item.Demanded = demanded;
+                item.EnqueuedTimestamp = Stopwatch.GetTimestamp();
+
+                if (demanded && DemandFirstEnabled && !item.CountedDemand)
+                {
+                    item.CountedDemand = true;
+                    AddDemandedInFlight();
+                }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                            else
+                            {
+                                Monitor.Wait(_queueLock);
+                            }
+""",
+    """                            else if (DemandFirstHoldsSpeculativeWork)
+                            {
+                                // The other queue's demanded jobs do not pulse this lock; look again soon.
+                                Monitor.Wait(_queueLock, 20);
+                            }
+                            else
+                            {
+                                Monitor.Wait(_queueLock);
+                            }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                        _scheduled.Remove(item.Completion.Task);
+                        item.Runner = null;
+""",
+    """                        _scheduled.Remove(item.Completion.Task);
+                        item.Runner = null;
+
+                        if (item.CountedDemand)
+                        {
+                            item.CountedDemand = false;
+
+                            if (RemoveDemandedInFlight())
+                            {
+                                Monitor.PulseAll(_queueLock);
+                            }
+                        }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs",
+    """                // While the game loads nothing is demanded yet, so demand lanes help with
+""",
+    """                // Demand-first: speculative work waits while the game waits on any compile.
+                if (node == null && DemandFirstHoldsSpeculativeWork)
+                {
+                    NoteDemandFirstHold();
+
+                    return null;
+                }
+
+                // While the game loads nothing is demanded yet, so demand lanes help with
+""",
+)
+add_experimental_toggle(
+    "MELONX_DEMAND_FIRST_COMPILES",
+    "experimentalDemandFirstCompiles",
+    "Demand-First Compiles",
+    "arrow.up.to.line",
+    "Experimental: after loading, background shader warm-up pauses whenever the game is waiting on a shader or pipeline, so the one it needs gets the CPU and the Metal compiler first. Aims to remove the 1-2 second freezes when new effects or areas appear. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs", "if (node == null && DemandFirstHoldsSpeculativeWork)")
