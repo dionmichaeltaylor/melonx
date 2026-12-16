@@ -13055,3 +13055,43 @@ replace_once(
 )
 assert_contains("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", ".menuNavigation(isActive: navigationActive, priority: 1)")
 assert_contains("src/MeloNX/MeloNX/Core/Controllers/ControllerManager.swift", "self.menuListeners.last(where: { $0.priority == highest })?.handler(event)")
+
+
+# Patch 102: Relaxed GC Memory (DOTNET_GCConserveMemory=0 at app start, default off).
+# Ryujinx.Library.csproj sets System.GC.ConserveMemory=9, the strongest setting: the GC compacts
+# gen2 whenever even a little of the heap is fragmented. The build 139 GC Pause Log for BOTW showed
+# 5-17 full blocking gen2 collections a minute, 36 of 37 of them compacting, each pausing every
+# thread for 40-93 ms (1-3 dropped frames at 30 fps), with a managed heap of only 450-500 MiB. With
+# the toggle on, DOTNET_GCConserveMemory=0 is set before the runtime starts, which the runtime reads
+# ahead of the value built into the app, so gen2 is compacted only when the GC itself decides it is
+# worth it. The heap may grow somewhat. Read at app start, so MeloNX must be closed fully and
+# reopened. The app-start GC diagnostic now also shows the value the GC is using.
+replace_once(
+    "src/MeloNX/MeloNX/UI/MeloNXApp.swift",
+    """    for env in environment { env.set() }
+""",
+    """    let relaxedGcMemory: Bool = NativeSettingsManager.shared.setting(forKey: "experimentalRelaxedGcMemory", default: false).value
+    if relaxedGcMemory {
+        // Overrides System.GC.ConserveMemory=9 from Ryujinx.Library.csproj.
+        environment.append(.init(string: "DOTNET_GCConserveMemory", value: "0"))
+    }
+
+    for env in environment { env.set() }
+""",
+)
+replace_once(
+    "src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs",
+    """$"DIAGNOSTICS: .NET GC app-start gen0size={Environment.GetEnvironmentVariable("DOTNET_GCgen0size") ?? "default"}, """,
+    """$"DIAGNOSTICS: .NET GC app-start gen0size={Environment.GetEnvironmentVariable("DOTNET_GCgen0size") ?? "default"}, conserve-memory={(GC.GetConfigurationVariables().TryGetValue("GCConserveMem", out object conserveMemory) ? conserveMemory : "unknown")}, """,
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+    """                NativeToggleRow("Relaxed GC Memory", icon: "memorychip",
+                                isOn: nativeSettingsManager.experimentalRelaxedGcMemory(false).projectedValue,
+                                info: "Experimental: stops the .NET garbage collector from compacting memory as aggressively as possible. Those full clean-ups pause every emulator thread for 40-90 ms several times a minute, a small stutter each time. Uses somewhat more memory. Takes effect after fully closing and reopening MeloNX.")
+
+                NativeToggleRow("Home Button Opens Menu", icon: "house",""",
+)
+assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", "DOTNET_GCConserveMemory")
+assert_contains("src/Ryujinx.Cpu/LightningJit/GuestCpuProfiler.cs", "conserve-memory=")
