@@ -13321,3 +13321,189 @@ add_experimental_toggle(
     "Experimental: for Adaptive Resolution. Changes the resolution 0.1x at a time instead of 0.25x, so it can settle at 1.1x or 1.2x instead of jumping to 1.25x and losing frame rate. 1.2x is 1080p for games that render 900p docked, like Breath of the Wild. Set Resolution Scale to the highest you want to allow. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs", "Step = _fineSteps ? 0.1f : 0.25f;")
+
+
+# Patch 105: Buffer Path Profile (MELONX_BUFFER_PATH_PROFILE, default off). 3.0 GPU-thread work.
+# In build 139's BOTW log the GPU thread spent up to 120 ms of every second binding buffers, more
+# than texture binding, but the profile only had one number for it. With the toggle on, the GPU-thread
+# profile line splits buffer-commit for draws into index, vertex, transform feedback, storage, uniform,
+# buffer textures and support buffer, and counts per second how many draws bound buffers and how
+# often vertex, storage and uniform bindings had to be rebuilt rather than only synchronised. This is
+# the data for the GPU-thread binding rewrite. Turns the GPU-thread profile on with it.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int TexturePoolSync = 10;
+        private const int CategoryCount = 11;
+""",
+    """        public const int TexturePoolSync = 10;
+        public const int BufferIndex = 11;
+        public const int BufferVertex = 12;
+        public const int BufferTransformFeedback = 13;
+        public const int BufferStorage = 14;
+        public const int BufferUniform = 15;
+        public const int BufferTextures = 16;
+        public const int BufferSupport = 17;
+        private const int CategoryCount = 18;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int PoolSyncs = 6;
+        private const int CounterCount = 7;
+""",
+    """        public const int PoolSyncs = 6;
+        public const int BufferDraws = 7;
+        public const int VertexRebinds = 8;
+        public const int StorageRebinds = 9;
+        public const int UniformRebinds = 10;
+        private const int CounterCount = 11;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public static bool PoolCountersEnabled { get; private set; }
+""",
+    """        public static bool PoolCountersEnabled { get; private set; }
+
+        public static bool BufferDetailEnabled { get; private set; }
+
+        public static long BeginBuffer()
+        {
+            return BufferDetailEnabled ? Stopwatch.GetTimestamp() : 0;
+        }
+
+        /// <summary>
+        /// Ends one buffer-commit step and starts the next.
+        /// </summary>
+        public static long StepBuffer(int category, long start)
+        {
+            if (start == 0)
+            {
+                return 0;
+            }
+
+            long now = Stopwatch.GetTimestamp();
+
+            _ticks[category] += now - start;
+            _counts[category]++;
+
+            return now;
+        }
+
+        public static void CountBuffer(int counter, bool condition = true)
+        {
+            if (BufferDetailEnabled && condition)
+            {
+                _counters[counter]++;
+            }
+        }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """            Enabled = profile || DetailEnabled || PoolCountersEnabled;
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: GPU profiling flags gpu-thread-profile={profile}, texture-path-timing={DetailEnabled}, texture-pool-counters={PoolCountersEnabled}.");
+""",
+    """            BufferDetailEnabled = Environment.GetEnvironmentVariable("MELONX_BUFFER_PATH_PROFILE") == "1";
+            Enabled = profile || DetailEnabled || PoolCountersEnabled || BufferDetailEnabled;
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: GPU profiling flags gpu-thread-profile={profile}, texture-path-timing={DetailEnabled}, texture-pool-counters={PoolCountersEnabled}, buffer-path-profile={BufferDetailEnabled}.");
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """            if (DetailEnabled)
+            {
+                double bindings = Ms(TextureBindings);
+""",
+    """            if (BufferDetailEnabled)
+            {
+                report += $" Buffer path (ms per second): index={Ms(BufferIndex):F1}, vertex={Ms(BufferVertex):F1}, transform-feedback={Ms(BufferTransformFeedback):F1}, storage={Ms(BufferStorage):F1}, uniform={Ms(BufferUniform):F1}, buffer-textures={Ms(BufferTextures):F1}, support-buffer={Ms(BufferSupport):F1}; per second: draws={PerSecond(BufferDraws):F0}, vertex-rebinds={PerSecond(VertexRebinds):F0}, storage-rebinds={PerSecond(StorageRebinds):F0}, uniform-rebinds={PerSecond(UniformRebinds):F0}.";
+            }
+
+            if (DetailEnabled)
+            {
+                double bindings = Ms(TextureBindings);
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """        private void CommitGraphicsBindingsUnprofiled(bool indexed)
+        {
+            BufferCache bufferCache = _channel.MemoryManager.Physical.BufferCache;
+""",
+    """        private void CommitGraphicsBindingsUnprofiled(bool indexed)
+        {
+            BufferCache bufferCache = _channel.MemoryManager.Physical.BufferCache;
+            long bufferStep = GpuThreadProfiler.BeginBuffer();
+
+            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.BufferDraws);
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            uint vbEnableMask = _vertexBuffersEnableMask;
+""",
+    """            bufferStep = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferIndex, bufferStep);
+            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.VertexRebinds, _vertexBuffersDirty || _rebind);
+
+            uint vbEnableMask = _vertexBuffersEnableMask;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            if (_transformFeedbackBuffersDirty || _rebind)
+""",
+    """            bufferStep = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferVertex, bufferStep);
+
+            if (_transformFeedbackBuffersDirty || _rebind)
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            if (_gpStorageBuffersDirty || _rebind)
+""",
+    """            bufferStep = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferTransformFeedback, bufferStep);
+            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.StorageRebinds, _gpStorageBuffersDirty || _rebind);
+
+            if (_gpStorageBuffersDirty || _rebind)
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            if (_gpUniformBuffersDirty || _rebind)
+""",
+    """            bufferStep = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferStorage, bufferStep);
+            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformRebinds, _gpUniformBuffersDirty || _rebind);
+
+            if (_gpUniformBuffersDirty || _rebind)
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            CommitBufferTextureBindings(bufferCache);
+
+            _rebind = false;
+
+            _context.SupportBufferUpdater.Commit();
+""",
+    """            bufferStep = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferUniform, bufferStep);
+
+            CommitBufferTextureBindings(bufferCache);
+
+            bufferStep = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferTextures, bufferStep);
+
+            _rebind = false;
+
+            _context.SupportBufferUpdater.Commit();
+
+            GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferSupport, bufferStep);
+""",
+)
+add_experimental_toggle(
+    "MELONX_BUFFER_PATH_PROFILE",
+    "experimentalBufferPathProfile",
+    "Buffer Path Profile",
+    "chart.bar.doc.horizontal",
+    "Diagnostics: splits the GPU thread's buffer-binding time into its parts (index, vertex, storage, uniform, buffer textures, support buffer) and counts how often each is rebuilt, every 5 seconds in the log. Used to target the next GPU-thread speed-ups. Costs a little CPU while on. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferSupport, bufferStep);")
