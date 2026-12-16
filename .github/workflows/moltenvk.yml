@@ -119,16 +119,21 @@ jobs:
           set -euo pipefail
           cd MoltenVK
           make ios
-          find Package -name 'libMoltenVK.dylib' -print
+          find Package -maxdepth 6 -path '*dynamic*' -print
 
       - name: Inspect library
         run: |
           set -euo pipefail
-          dylib="$(find MoltenVK/Package -path '*ios-arm64/*' -name 'libMoltenVK.dylib' | head -1)"
+          # MoltenVK 1.4 ships the dynamic library as MoltenVK.framework inside an xcframework. Take the
+          # device (ios-arm64) framework binary and give it the install name MeloNX's bundled copy uses.
+          dylib="$(find MoltenVK/Package -path '*dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework/MoltenVK' -type f | head -1)"
           if [ -z "$dylib" ]; then dylib="$(find MoltenVK/Package -name 'libMoltenVK.dylib' | grep -iv simulator | head -1)"; fi
-          test -n "$dylib"
+          if [ -z "$dylib" ]; then echo "No device MoltenVK library found:" >&2; find MoltenVK/Package -maxdepth 6 >&2; exit 1; fi
+          echo "Using $dylib"
           mkdir -p out
           cp "$dylib" out/libMoltenVK.dylib
+          install_name_tool -id @rpath/libMoltenVK.dylib out/libMoltenVK.dylib
+          codesign --force --sign - out/libMoltenVK.dylib
           lipo -info out/libMoltenVK.dylib
           otool -l out/libMoltenVK.dylib | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' | head -20
           otool -L out/libMoltenVK.dylib
