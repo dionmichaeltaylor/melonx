@@ -13968,3 +13968,183 @@ add_experimental_toggle(
     "Experimental: on a 4K TV, sends the picture at 1080p and lets the TV upscale it, instead of upscaling every frame to 4K on the iPad. Games render 1080p at most, so this saves GPU time and memory with little or no visible difference. The iPad screen is unchanged. Applies to the next game launch.",
 )
 assert_contains("src/MeloNX/MeloNX/UI/Emulation/Metal/MetalView.swift", "let scale = min(screen.scale, 1920 / bounds.width, 1080 / bounds.height)")
+
+# Patch 111: Fast Yield (MELONX_FAST_YIELD, default off). BOTW's guest CPU profile shows
+# 100-130k SleepThread calls per second (guest spin-wait yields). Every yield takes the
+# kernel-wide critical section (one Monitor shared by all four guest cores) and, on leaving it,
+# runs a full thread selection over every core, even when the yielding thread is the only one
+# at its priority on its core and the yield cannot change anything. With the toggle on, a plain
+# yield (timeout 0) by a thread that is alone in its core's queue at its priority returns at
+# once, as Horizon's own yield does. The check reads the queue without the lock: if another
+# thread becomes ready at that moment, the spinning thread's next yield takes the full path.
+# Load-balancing yields (-1, -2) and real sleeps are unchanged. When on, logs a yield breakdown
+# every 5 seconds.
+(ROOT / "src/Ryujinx.HLE/HOS/Kernel/Threading/KernelYieldTuning.cs").write_text(
+    """using Ryujinx.Common.Logging;
+using System;
+using System.Threading;
+
+namespace Ryujinx.HLE.HOS.Kernel.Threading
+{
+    /// <summary>
+    /// Experimental: skips no-op guest yields (MELONX_FAST_YIELD, default off) and reports yield counts.
+    /// </summary>
+    static class KernelYieldTuning
+    {
+        public static readonly bool Enabled = Environment.GetEnvironmentVariable("MELONX_FAST_YIELD") == "1";
+
+        private static long _yields;
+        private static long _skipped;
+        private static long _loadBalancing;
+        private static long _toAnyThread;
+        private static long _sleeps;
+        private static long _nextReportMs;
+        private static int _announced;
+
+        public static void CountSleep(long timeout)
+        {
+            if (Interlocked.Exchange(ref _announced, 1) == 0)
+            {
+                Logger.Notice.Print(LogClass.KernelScheduler, $"DIAGNOSTICS: kernel flags fast-yield={Enabled}.");
+                _nextReportMs = Environment.TickCount64 + 5000;
+            }
+
+            if (!Enabled)
+            {
+                return;
+            }
+
+            switch (timeout)
+            {
+                case 0:
+                    Interlocked.Increment(ref _yields);
+                    break;
+                case -1:
+                    Interlocked.Increment(ref _loadBalancing);
+                    break;
+                case -2:
+                    Interlocked.Increment(ref _toAnyThread);
+                    break;
+                default:
+                    Interlocked.Increment(ref _sleeps);
+                    break;
+            }
+
+            long now = Environment.TickCount64;
+            long next = Volatile.Read(ref _nextReportMs);
+
+            if (now >= next && Interlocked.CompareExchange(ref _nextReportMs, now + 5000, next) == next)
+            {
+                double seconds = Math.Max(1.0, now - next + 5000) / 1000.0;
+
+                long yields = Interlocked.Exchange(ref _yields, 0);
+                long skipped = Interlocked.Exchange(ref _skipped, 0);
+                long loadBalancing = Interlocked.Exchange(ref _loadBalancing, 0);
+                long toAnyThread = Interlocked.Exchange(ref _toAnyThread, 0);
+                long sleeps = Interlocked.Exchange(ref _sleeps, 0);
+
+                Logger.Notice.Print(LogClass.KernelScheduler,
+                    $"DIAGNOSTICS: guest yields ({seconds:F1} s): yield/s={yields / seconds:F0} (skipped as no-op/s={skipped / seconds:F0}), " +
+                    $"load-balancing-yield/s={loadBalancing / seconds:F0}, yield-to-any/s={toAnyThread / seconds:F0}, timed-sleep/s={sleeps / seconds:F0}.");
+            }
+        }
+
+        /// <summary>
+        /// True when a plain yield by this thread cannot switch threads: it is running and is the only
+        /// thread scheduled at its priority on its core. Read without the critical section.
+        /// </summary>
+        public static bool TrySkipYield(KernelContext context, KThread thread)
+        {
+            if (thread.SchedFlags != ThreadSchedState.Running)
+            {
+                return false;
+            }
+
+            int core = thread.ActiveCore;
+            int prio = thread.DynamicPriority;
+
+            if ((uint)core >= (uint)KScheduler.CpuCoresCount || (uint)prio >= KScheduler.PrioritiesCount)
+            {
+                return false;
+            }
+
+            if (!context.PriorityQueue.IsOnlyScheduledThread(prio, core, thread))
+            {
+                return false;
+            }
+
+            Interlocked.Increment(ref _skipped);
+
+            return true;
+        }
+    }
+}
+""",
+    encoding="utf-8",
+)
+replace_once(
+    "src/Ryujinx.HLE/HOS/Kernel/Threading/KPriorityQueue.cs",
+    """        private LinkedList<KThread> ScheduledQueue(int prio, int core)
+        {""",
+    """        /// <summary>
+        /// Fast Yield: true when the thread is the only one scheduled at this priority on this core.
+        /// Lock-free read; the answer can be stale by the time the caller acts on it.
+        /// </summary>
+        public bool IsOnlyScheduledThread(int prio, int core, KThread thread)
+        {
+            LinkedList<KThread> queue = ScheduledQueue(prio, core);
+
+            return queue.Count == 1 && ReferenceEquals(queue.First?.Value, thread);
+        }
+
+        private LinkedList<KThread> ScheduledQueue(int prio, int core)
+        {""",
+)
+replace_once(
+    "src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs",
+    """        public static void Yield(KernelContext context)
+        {
+            KThread currentThread = KernelStatic.GetCurrentThread();
+
+            if (!currentThread.IsSchedulable)
+            {
+                return;
+            }
+
+            context.CriticalSection.Enter();""",
+    """        public static void Yield(KernelContext context)
+        {
+            KThread currentThread = KernelStatic.GetCurrentThread();
+
+            if (!currentThread.IsSchedulable)
+            {
+                return;
+            }
+
+            if (KernelYieldTuning.Enabled && KernelYieldTuning.TrySkipYield(context, currentThread))
+            {
+                return;
+            }
+
+            context.CriticalSection.Enter();""",
+)
+replace_once(
+    "src/Ryujinx.HLE/HOS/Kernel/SupervisorCall/Syscall.cs",
+    """        public void SleepThread(long timeout)
+        {
+            if (timeout < 1)""",
+    """        public void SleepThread(long timeout)
+        {
+            KernelYieldTuning.CountSleep(timeout);
+
+            if (timeout < 1)""",
+)
+add_experimental_toggle(
+    "MELONX_FAST_YIELD",
+    "experimentalFastYield",
+    "Fast Yield",
+    "arrow.uturn.forward",
+    "Experimental: games call yield over 100,000 times a second while they wait. Each call locks the whole emulated kernel and reschedules all four CPU cores, even when there is no other thread to switch to. This returns at once in that case, as the Switch itself does, which saves CPU time and heat. Logs a yield breakdown every 5 seconds. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs", "KernelYieldTuning.TrySkipYield(context, currentThread)")
+assert_contains("src/Ryujinx.HLE/HOS/Kernel/SupervisorCall/Syscall.cs", "KernelYieldTuning.CountSleep(timeout);")
