@@ -46,7 +46,8 @@ device with the same scene, all toggles off then all on, relaunching for startup
 | 15 | Reuse per-frame render targets instead of recreating them | Planned |
 | 16 | Heat-aware pacing: step resolution down at "Fair" before iOS throttles at "Serious" | Planned |
 | 17 | Async shaders: skip a draw until its pipeline is ready (brief pop-in instead of a freeze) | Research |
-| 18 | Hot-function JIT re-optimisation for guest CPU code | Research (large) |
+| 18 | Hot-function JIT re-optimisation for guest CPU code. See the JIT notes below: measure call overhead first, then inline small hot functions | Research (large) |
+| 31 | Fast Yield: skip guest yields that cannot switch threads (BOTW makes 100-130k per second) | Built, toggle off (`MELONX_FAST_YIELD`) |
 
 ## 4. Picture quality on the TV
 
@@ -79,6 +80,37 @@ device with the same scene, all toggles off then all on, relaunching for startup
 |---|------|--------|
 | 29 | Native Metal backend: port the experimental Ryujinx Metal renderer so graphics skip the Vulkan to MoltenVK translation entirely. Very large; the upstream renderer was incomplete | Research (very large) |
 | 30 | Backport GPU and CPU fixes from current upstream Ryujinx forks that the pinned MeloNX source does not have | Research |
+
+## JIT notes (item 18)
+
+**What runs today.** On iOS with the Host memory modes, MeloNX uses LightningJit, not ARMeilleure (`ArmProcessContextFactory.cs:72`). LightningJit is a single-tier ARM64-to-ARM64 rewriter: it copies most guest instructions unchanged, remaps registers, and rewrites only memory accesses, branches, calls and system instructions. It never recompiles a function, so ARMeilleure's "rejit after 100 calls" tier does not exist on this path.
+
+**Where it is already cheap.**
+- Memory access (Host Unsafe, the default): one extra `ADD` per access, with offsets folded in. No bounds check to remove.
+- Loops: a 4-instruction interrupt check at each loop end (`WriteSyncPoint`), which is cheap.
+
+**Where the cost is: guest function calls.** Each `BL`/`BLR` between guest functions does the following:
+1. The caller stores the guest registers it changed to the context in memory.
+2. It spills its host registers.
+3. It loads the target from the function table (an inline two-level lookup for indirect calls).
+4. It calls the target, then checks that the call returned to the expected address.
+5. On return, it reloads its spills and the guest registers it needs next.
+
+The callee also loads its registers from the context in its prologue and stores them back before it returns. A native call is about 2 instructions; here it is roughly 20-60 instructions plus memory traffic, depending on how many registers are live.
+
+**What a second tier could do.**
+- Inline small leaf functions: no calls, no loops, at most about 64 instructions, ending in `RET` with `X30` untouched. Set `X30` to the return address, as the guest expects, and turn the `RET` into a branch back. This removes all of the call overhead for getters and math helpers.
+- Recompile hot functions in the background and swap the function-table entry, keeping the old code alive for threads still running it.
+- Smaller wins: link constant-target calls directly, and skip the context reload for registers the inlined callee does not write.
+
+**Why it is not first.** The BOTW guest CPU profile (Dec 5 logs) shows guest threads well below a full core: MainThread 18-30%, each Worker 13-22%. Their wall time is mostly waiting (`WaitProcessWideKey`). The frame rate is limited by the GPU thread and heat, not by guest code speed. A faster guest mostly means less heat, which still matters because heat roughly doubles GPU-thread costs.
+
+**Plan.**
+1. Measure: add a JIT call counter diagnostic (guest calls per second per thread; only emitted when the diagnostic is on). If calls times about 30 instructions comes to under 10% of guest CPU, stop here.
+2. Prototype "Inline Small Functions" at first compile, behind a toggle, with no tiering. It is simpler, and JIT Warm Start already pre-translates functions at boot.
+3. Add tiering (hit counters and a background recompile) only if inlining everything at first compile costs too much compile time or code memory.
+
+**Cheaper CPU win found in the same profile:** 100-130k `SleepThread` calls per second. Each takes the kernel-wide lock and reschedules all four cores. Fast Yield (item 31) skips the cases that cannot switch threads.
 
 ## Suggested order
 
