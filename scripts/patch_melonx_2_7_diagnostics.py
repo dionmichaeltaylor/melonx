@@ -13718,3 +13718,141 @@ replace_once(
 """,
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/Image/TextureBindingsManager.cs", "GpuThreadProfiler.StepDetail(GpuThreadProfiler.SlowHostBind, slowStep);")
+
+# Patch 108: Console Home always owns the controller (fix). Build 141 report: the controller still
+# drives the old library behind Console Home. Each console screen decided for itself whether to
+# take input (iPad only while no display is connected, TV only while its screen is up), so when
+# both said no, the library underneath (always listening) won. Now the iPad host, which is on
+# screen whenever no game runs, takes the controller at the highest priority and passes each
+# press to the TV console while it is up, else to the iPad console. The old library only listens
+# while it has been opened from Console Home (Library tab), and the Home button brings the
+# console back as before. Logs which screen gets the controller.
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """    /// Set when the host goes away for a game, so its return can restore the TV home screen.
+    var gameShownSinceHost = false
+""",
+    """    /// Set when the host goes away for a game, so its return can restore the TV home screen.
+    var gameShownSinceHost = false
+
+    /// Controller handlers of the console screens on show. The TV one wins while it is up.
+    private var tvNavigation: (token: UUID, handler: (MenuNavigation) -> Void)?
+    private var iPadNavigation: (token: UUID, handler: (MenuNavigation) -> Void)?
+    private var lastRouteTarget = ""
+
+    func registerNavigation(_ token: UUID, external: Bool, handler: @escaping (MenuNavigation) -> Void) {
+        if external {
+            tvNavigation = (token, handler)
+        } else {
+            iPadNavigation = (token, handler)
+        }
+    }
+
+    func unregisterNavigation(_ token: UUID) {
+        if tvNavigation?.token == token {
+            tvNavigation = nil
+        }
+
+        if iPadNavigation?.token == token {
+            iPadNavigation = nil
+        }
+    }
+
+    /// Sends a controller press to the console screen in use: the TV while it shows the home screen, else the iPad.
+    func route(_ event: MenuNavigation) {
+        let target = tvNavigation != nil ? "TV" : (iPadNavigation != nil ? "iPad" : "no")
+
+        if target != lastRouteTarget {
+            lastRouteTarget = target
+            NSLog("%@", "DIAGNOSTICS: console home controller input goes to the \\(target) screen.")
+        }
+
+        (tvNavigation?.handler ?? iPadNavigation?.handler)?(event)
+    }
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """        .onReceive(bridge.$requestedTab) { tab in
+            guard let tab else { return }
+""",
+    """        .menuNavigation(isActive: !bridge.iPadConsoleHidden && hostEmulationStopped, priority: 1) { event in
+            bridge.route(event)
+        }
+        .onReceive(bridge.$requestedTab) { tab in
+            guard let tab else { return }
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """            bridge.hostActive = false
+            bridge.gameShownSinceHost = true
+        }
+    }
+}
+""",
+    """            bridge.hostActive = false
+            bridge.gameShownSinceHost = true
+        }
+    }
+
+    private var hostEmulationStopped: Bool {
+        if case .stopped = ryujinxController.isRunning {
+            return true
+        }
+
+        return false
+    }
+}
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """        .menuNavigation(isActive: navigationActive, priority: 1) { event in
+            navigate(event)
+        }
+        .onChange(of: navigationActive) { active in
+""",
+    """        .onAppear {
+            ConsoleHomeBridge.shared.registerNavigation(navigationToken, external: isExternal) { event in
+                guard navigationReady, emulationStopped else { return }
+
+                navigate(event)
+            }
+        }
+        .onDisappear {
+            ConsoleHomeBridge.shared.unregisterNavigation(navigationToken)
+        }
+        .onChange(of: navigationActive) { active in
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift",
+    """    @State private var navigationReady = false
+""",
+    """    @State private var navigationReady = false
+    @State private var navigationToken = UUID()
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/GamesList/GamesListView.swift",
+    """    private var isNavigable: Bool {
+        activeSheet == nil && controllerEditor == nil
+    }
+""",
+    """    private var isNavigable: Bool {
+        // Console Home is the main view: the library only takes the controller once opened from it.
+        activeSheet == nil && controllerEditor == nil && consoleBridge.iPadConsoleHidden
+    }
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/GamesList/GamesListView.swift",
+    """    @State var controllerEditor: GameInfo?
+""",
+    """    @State var controllerEditor: GameInfo?
+    @ObservedObject var consoleBridge = ConsoleHomeBridge.shared
+""",
+)
+assert_contains("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", "bridge.route(event)")
+assert_absent("src/MeloNX/MeloNX/UI/Main/Console/ConsoleHomeView.swift", ".menuNavigation(isActive: navigationActive, priority: 1)")
