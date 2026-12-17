@@ -23,39 +23,134 @@ index 184ff62..39e1a37 100644
  #pragma mark Construction
  
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
-index 33db654..9659ede 100644
+index 33db654..282253f 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
-@@ -27,6 +27,7 @@
+@@ -27,6 +27,9 @@
  #endif
  #include "mvk_datatypes.hpp"
  #include <sys/stat.h>
 +#include <atomic>
++#include <mutex>
++#include <shared_mutex>
  #include <sstream>
  
  #ifndef MVK_USE_CEREAL
-@@ -2977,10 +2978,137 @@ MVKPipelineCache::~MVKPipelineCache() {
+@@ -2977,10 +2980,389 @@ MVKPipelineCache::~MVKPipelineCache() {
  }
  
  
 +#pragma mark -
 +#pragma mark MeloNX Metal shader archive
 +
-+// MeloNX: Metal binary archive (MELONX_METAL_ARCHIVE=1, default off). Pipelines found in the archive
-+// are loaded without compiling; pipelines compiled normally are added to the archive on a background
-+// queue, which is saved to Library/Caches a few seconds after the last addition. If the saved archive
-+// cannot be loaded (for example after an iOS update), it is discarded and rebuilt.
++// MeloNX: Metal binary archive (MELONX_METAL_ARCHIVE=1, default off).
++// - One archive per game: Library/Caches/MeloNX-MetalArchive/<MELONX_METAL_ARCHIVE_ID>.metallib, where
++//   MeloNX sets the ID to the title ID. The old shared pipelines.metallib is deleted.
++// - The archive loads on a background queue. Until it is ready, pipelines compile as usual.
++// - A lookup waits at most 500 ms. A slow lookup counts as a miss and the pipeline compiles as usual.
++//   After 8 slow lookups the archive is turned off for the rest of the session.
++// - Pipelines compiled normally are queued and added to the archive only after 3 s without new compiles,
++//   one at a time, so additions never compete with the game's own compiles. Lookups skip the archive
++//   while an addition or save is running.
++// - Saved 5 s after the last addition. Additions stop once the file reaches 256 MB.
++// - A Metal compiler service error (for example an interrupted XPC connection) turns the archive off
++//   for the rest of the session.
++
++static const int64_t kMVKMeloNXLookupTimeoutNs = 500 * NSEC_PER_MSEC;
++static const uint32_t kMVKMeloNXMaxLookupTimeouts = 8;
++static const uint32_t kMVKMeloNXMaxAddFailures = 3;
++static const NSUInteger kMVKMeloNXMaxPending = 4096;
++static const unsigned long long kMVKMeloNXArchiveMaxBytes = 256ull * 1024ull * 1024ull;
 +
 +static id<MTLBinaryArchive> _mvkMeloNXArchive = nil;
 +static NSURL* _mvkMeloNXArchiveURL = nil;
 +static dispatch_queue_t _mvkMeloNXArchiveQueue = nil;
++static dispatch_source_t _mvkMeloNXArchiveStatsTimer = nil;
++static NSMutableArray* _mvkMeloNXArchivePending = nil;			// only touched on _mvkMeloNXArchiveQueue
++static std::shared_mutex _mvkMeloNXArchiveLock;					// shared: lookups; exclusive: additions and saves
++static std::atomic<bool> _mvkMeloNXArchiveReady{false};
++static std::atomic<bool> _mvkMeloNXArchiveDisabled{false};
++static std::atomic<bool> _mvkMeloNXArchiveFull{false};
 +static std::atomic<uint32_t> _mvkMeloNXArchiveHits{0};
 +static std::atomic<uint32_t> _mvkMeloNXArchiveMisses{0};
++static std::atomic<uint32_t> _mvkMeloNXArchiveSkipped{0};
++static std::atomic<uint32_t> _mvkMeloNXArchiveTimeouts{0};
 +static std::atomic<uint32_t> _mvkMeloNXArchiveAdds{0};
++static std::atomic<uint32_t> _mvkMeloNXArchiveAddFailures{0};
++static std::atomic<uint32_t> _mvkMeloNXArchiveActivity{0};
 +static std::atomic<uint32_t> _mvkMeloNXArchiveSaveGeneration{0};
-+static const unsigned long long kMVKMeloNXArchiveMaxBytes = 1024ull * 1024ull * 1024ull;
 +
-+static id<MTLBinaryArchive> mvkMeloNXArchive(id<MTLDevice> mtlDev) {
++static void mvkMeloNXArchiveDisable(NSString* reason) {
++	if ( !_mvkMeloNXArchiveDisabled.exchange(true) ) {
++		NSLog(@"DIAGNOSTICS: Metal shader archive turned off for this session: %@. Pipelines compile as usual.", reason);
++	}
++}
++
++// Errors that mean the Metal compiler service itself is in trouble.
++static bool mvkMeloNXIsServiceError(NSError* err) {
++	NSString* text = err.localizedDescription;
++	if ( !text ) { return false; }
++	return [text rangeOfString: @"XPC"].location != NSNotFound ||
++		   [text rangeOfString: @"interrupted" options: NSCaseInsensitiveSearch].location != NSNotFound ||
++		   [text rangeOfString: @"internal error" options: NSCaseInsensitiveSearch].location != NSNotFound;
++}
++
++static NSString* mvkMeloNXArchiveFileName() {
++	const char* rawId = getenv("MELONX_METAL_ARCHIVE_ID");
++	NSMutableString* name = [NSMutableString string];
++	if (rawId) {
++		for (const char* c = rawId; *c && name.length < 32; c++) {
++			if (isalnum((unsigned char)*c) || *c == '-' || *c == '_') { [name appendFormat: @"%c", *c]; }
++		}
++	}
++	if (name.length == 0) { [name setString: @"default"]; }
++	return [name stringByAppendingString: @".metallib"];
++}
++
++static void mvkMeloNXArchiveLogStats(const char* when) {
++	NSLog(@"DIAGNOSTICS: Metal shader archive %s: hits=%u, misses=%u, skipped while busy=%u, slow lookups=%u, added=%u, add failures=%u, waiting to add=%lu%s.",
++		  when, _mvkMeloNXArchiveHits.load(), _mvkMeloNXArchiveMisses.load(), _mvkMeloNXArchiveSkipped.load(),
++		  _mvkMeloNXArchiveTimeouts.load(), _mvkMeloNXArchiveAdds.load(), _mvkMeloNXArchiveAddFailures.load(),
++		  (unsigned long)_mvkMeloNXArchivePending.count, _mvkMeloNXArchiveDisabled.load() ? ", off" : "");
++}
++
++// Runs on the archive queue.
++static void mvkMeloNXArchiveLoad(id<MTLDevice> mtlDev) {
++	uint64_t startTimestamp = mvkGetTimestamp();
++	NSFileManager* fm = [NSFileManager defaultManager];
++	unsigned long long existingBytes = [[fm attributesOfItemAtPath: _mvkMeloNXArchiveURL.path error: nil] fileSize];
++	if (existingBytes >= kMVKMeloNXArchiveMaxBytes) { _mvkMeloNXArchiveFull = true; }
++
++	MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
++	if (existingBytes > 0) { desc.url = _mvkMeloNXArchiveURL; }
++	NSError* err = nil;
++	id<MTLBinaryArchive> archive = [mtlDev newBinaryArchiveWithDescriptor: desc error: &err];		// retained
++	if ( !archive && existingBytes > 0 ) {
++		NSLog(@"DIAGNOSTICS: Metal shader archive could not be loaded (%@); starting a new one.", err.localizedDescription);
++		[fm removeItemAtURL: _mvkMeloNXArchiveURL error: nil];
++		_mvkMeloNXArchiveFull = false;
++		existingBytes = 0;
++		desc.url = nil;
++		err = nil;
++		archive = [mtlDev newBinaryArchiveWithDescriptor: desc error: &err];	// retained
++	}
++	[desc release];
++	if ( !archive ) {
++		mvkMeloNXArchiveDisable([NSString stringWithFormat: @"unavailable (%@)", err.localizedDescription]);
++		return;
++	}
++
++	{
++		std::unique_lock<std::shared_mutex> guard(_mvkMeloNXArchiveLock);
++		_mvkMeloNXArchive = archive;
++	}
++	_mvkMeloNXArchiveReady = true;
++	NSLog(@"DIAGNOSTICS: Metal shader archive %@ ready, %llu bytes, loaded in %.1f s%s.",
++		  _mvkMeloNXArchiveURL.lastPathComponent, existingBytes, mvkGetElapsedNanoseconds(startTimestamp) / 1e9,
++		  _mvkMeloNXArchiveFull.load() ? " (full: no more additions)" : "");
++}
++
++static void mvkMeloNXArchiveInit(id<MTLDevice> mtlDev) {
 +	static dispatch_once_t onceToken;
 +	dispatch_once(&onceToken, ^{
 +		const char* flag = getenv("MELONX_METAL_ARCHIVE");
@@ -66,79 +161,250 @@ index 33db654..9659ede 100644
 +		NSString* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
 +		if ( !caches ) { return; }
 +		NSString* dir = [caches stringByAppendingPathComponent: @"MeloNX-MetalArchive"];
-+		[[NSFileManager defaultManager] createDirectoryAtPath: dir withIntermediateDirectories: YES attributes: nil error: nil];
-+		_mvkMeloNXArchiveURL = [[NSURL fileURLWithPath: [dir stringByAppendingPathComponent: @"pipelines.metallib"]] retain];
-+		_mvkMeloNXArchiveQueue = dispatch_queue_create("MeloNX.MetalArchive", DISPATCH_QUEUE_SERIAL);
-+
 +		NSFileManager* fm = [NSFileManager defaultManager];
-+		unsigned long long existingBytes = [[fm attributesOfItemAtPath: _mvkMeloNXArchiveURL.path error: nil] fileSize];
-+		if (existingBytes > kMVKMeloNXArchiveMaxBytes) {
-+			[fm removeItemAtURL: _mvkMeloNXArchiveURL error: nil];
-+			NSLog(@"DIAGNOSTICS: Metal shader archive was over 1 GB (%llu bytes); starting a new one.", existingBytes);
-+			existingBytes = 0;
++		[fm createDirectoryAtPath: dir withIntermediateDirectories: YES attributes: nil error: nil];
++
++		// Builds before per-game archives shared one file across games.
++		NSString* shared = [dir stringByAppendingPathComponent: @"pipelines.metallib"];
++		if ([fm fileExistsAtPath: shared]) {
++			[fm removeItemAtPath: shared error: nil];
++			NSLog(@"DIAGNOSTICS: Metal shader archive: deleted the old shared archive; each game now has its own.");
 +		}
 +
-+		MTLBinaryArchiveDescriptor* desc = [MTLBinaryArchiveDescriptor new];
-+		if (existingBytes > 0) { desc.url = _mvkMeloNXArchiveURL; }
-+		NSError* err = nil;
-+		_mvkMeloNXArchive = [mtlDev newBinaryArchiveWithDescriptor: desc error: &err];		// retained
-+		if ( !_mvkMeloNXArchive && existingBytes > 0 ) {
-+			NSLog(@"DIAGNOSTICS: Metal shader archive could not be loaded (%@); starting a new one.", err.localizedDescription);
-+			[fm removeItemAtURL: _mvkMeloNXArchiveURL error: nil];
-+			desc.url = nil;
-+			err = nil;
-+			_mvkMeloNXArchive = [mtlDev newBinaryArchiveWithDescriptor: desc error: &err];	// retained
-+		}
-+		[desc release];
-+		if (_mvkMeloNXArchive) {
-+			NSLog(@"DIAGNOSTICS: Metal shader archive loaded, %llu bytes.", existingBytes);
-+		} else {
-+			NSLog(@"DIAGNOSTICS: Metal shader archive unavailable (%@).", err.localizedDescription);
-+		}
++		_mvkMeloNXArchiveURL = [[NSURL fileURLWithPath: [dir stringByAppendingPathComponent: mvkMeloNXArchiveFileName()]] retain];
++		_mvkMeloNXArchivePending = [NSMutableArray new];		// retained
++		dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
++		_mvkMeloNXArchiveQueue = dispatch_queue_create("MeloNX.MetalArchive", attr);
++
++		id<MTLDevice> device = [mtlDev retain];
++		dispatch_async(_mvkMeloNXArchiveQueue, ^{
++			@autoreleasepool { mvkMeloNXArchiveLoad(device); }
++			[device release];
++		});
++
++		_mvkMeloNXArchiveStatsTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _mvkMeloNXArchiveQueue);
++		dispatch_source_set_timer(_mvkMeloNXArchiveStatsTimer, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), 30 * NSEC_PER_SEC, NSEC_PER_SEC);
++		dispatch_source_set_event_handler(_mvkMeloNXArchiveStatsTimer, ^{
++			static uint32_t lastTotal = 0;
++			uint32_t total = _mvkMeloNXArchiveHits + _mvkMeloNXArchiveMisses + _mvkMeloNXArchiveSkipped + _mvkMeloNXArchiveAdds;
++			if (total != lastTotal) {
++				lastTotal = total;
++				mvkMeloNXArchiveLogStats("so far");
++			}
++		});
++		dispatch_resume(_mvkMeloNXArchiveStatsTimer);
 +	});
++}
++
++// The archive when it is loaded and not turned off, otherwise nil.
++static id<MTLBinaryArchive> mvkMeloNXArchiveIfReady(id<MTLDevice> mtlDev) {
++	mvkMeloNXArchiveInit(mtlDev);
++	if ( !_mvkMeloNXArchiveReady || _mvkMeloNXArchiveDisabled ) { return nil; }
 +	return _mvkMeloNXArchive;
 +}
 +
-+// Saves the archive about 5 seconds after the last addition.
++// A lookup whose caller may stop waiting before Metal answers. Both sides hold a reference.
++struct MVKMeloNXLookup {
++	std::mutex lock;
++	id result = nil;
++	bool done = false;
++	bool abandoned = false;
++	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
++	std::atomic<int> refs{2};
++
++	void releaseRef() {
++		if (--refs == 0) {
++			[result release];
++			dispatch_release(sem);
++			delete this;
++		}
++	}
++
++	void deliver(id state) {
++		{
++			std::lock_guard<std::mutex> guard(lock);
++			if ( !abandoned && state ) { result = [state retain]; }
++			done = true;
++		}
++		dispatch_semaphore_signal(sem);
++		releaseRef();
++	}
++
++	// Returns a retained state, or nil on a miss or when Metal took longer than the timeout.
++	id wait(bool& timedOut) {
++		dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, kMVKMeloNXLookupTimeoutNs));
++		id state = nil;
++		{
++			std::lock_guard<std::mutex> guard(lock);
++			if (done) {
++				state = result;
++				result = nil;
++			} else {
++				abandoned = true;
++				timedOut = true;
++			}
++		}
++		releaseRef();
++		return state;
++	}
++};
++
++static void mvkMeloNXArchiveCountLookup(id state, bool timedOut) {
++	if (state) {
++		_mvkMeloNXArchiveHits++;
++	} else {
++		_mvkMeloNXArchiveMisses++;
++	}
++	if (timedOut) {
++		uint32_t timeouts = ++_mvkMeloNXArchiveTimeouts;
++		if (timeouts == 1) { NSLog(@"DIAGNOSTICS: Metal shader archive lookup took over 500 ms; compiling that pipeline as usual."); }
++		if (timeouts >= kMVKMeloNXMaxLookupTimeouts) {
++			mvkMeloNXArchiveDisable([NSString stringWithFormat: @"%u lookups took over 500 ms", timeouts]);
++		}
++	}
++}
++
++static id<MTLRenderPipelineState> mvkMeloNXArchiveLookupRender(id<MTLDevice> mtlDev, MTLRenderPipelineDescriptor* desc) {
++	id<MTLBinaryArchive> archive = mvkMeloNXArchiveIfReady(mtlDev);
++	if ( !archive ) { return nil; }
++	std::shared_lock<std::shared_mutex> guard(_mvkMeloNXArchiveLock, std::try_to_lock);
++	if ( !guard.owns_lock() ) {
++		_mvkMeloNXArchiveSkipped++;
++		return nil;
++	}
++
++	MVKMeloNXLookup* lookup = new MVKMeloNXLookup();
++	@autoreleasepool {
++		MTLRenderPipelineDescriptor* lookupDesc = [desc copy];		// retained
++		lookupDesc.binaryArchives = @[archive];
++		@synchronized (mtlDev) {
++			[mtlDev newRenderPipelineStateWithDescriptor: lookupDesc
++												 options: MTLPipelineOptionFailOnBinaryArchiveMiss
++									   completionHandler: ^(id<MTLRenderPipelineState> ps, MTLRenderPipelineReflection*, NSError*) {
++										   lookup->deliver(ps);
++									   }];
++		}
++		[lookupDesc release];
++	}
++	bool timedOut = false;
++	id<MTLRenderPipelineState> state = lookup->wait(timedOut);
++	mvkMeloNXArchiveCountLookup(state, timedOut);
++	return state;
++}
++
++static id<MTLComputePipelineState> mvkMeloNXArchiveLookupCompute(id<MTLDevice> mtlDev, MTLComputePipelineDescriptor* desc) {
++	id<MTLBinaryArchive> archive = mvkMeloNXArchiveIfReady(mtlDev);
++	if ( !archive ) { return nil; }
++	std::shared_lock<std::shared_mutex> guard(_mvkMeloNXArchiveLock, std::try_to_lock);
++	if ( !guard.owns_lock() ) {
++		_mvkMeloNXArchiveSkipped++;
++		return nil;
++	}
++
++	MVKMeloNXLookup* lookup = new MVKMeloNXLookup();
++	@autoreleasepool {
++		MTLComputePipelineDescriptor* lookupDesc = [desc copy];		// retained
++		lookupDesc.binaryArchives = @[archive];
++		@synchronized (mtlDev) {
++			[mtlDev newComputePipelineStateWithDescriptor: lookupDesc
++												  options: MTLPipelineOptionFailOnBinaryArchiveMiss
++										completionHandler: ^(id<MTLComputePipelineState> ps, MTLComputePipelineReflection*, NSError*) {
++											lookup->deliver(ps);
++										}];
++		}
++		[lookupDesc release];
++	}
++	bool timedOut = false;
++	id<MTLComputePipelineState> state = lookup->wait(timedOut);
++	mvkMeloNXArchiveCountLookup(state, timedOut);
++	return state;
++}
++
++// Saves the archive about 5 seconds after the last addition. Runs on the archive queue.
 +static void mvkMeloNXArchiveScheduleSave() {
 +	uint32_t generation = ++_mvkMeloNXArchiveSaveGeneration;
-+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), _mvkMeloNXArchiveQueue, ^{
-+		if (generation != _mvkMeloNXArchiveSaveGeneration.load()) { return; }
++	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), _mvkMeloNXArchiveQueue, ^{ @autoreleasepool {
++		if (generation != _mvkMeloNXArchiveSaveGeneration.load() || _mvkMeloNXArchiveDisabled) { return; }
 +		NSError* err = nil;
-+		if ([_mvkMeloNXArchive serializeToURL: _mvkMeloNXArchiveURL error: &err]) {
++		BOOL saved;
++		{
++			std::unique_lock<std::shared_mutex> guard(_mvkMeloNXArchiveLock);
++			saved = [_mvkMeloNXArchive serializeToURL: _mvkMeloNXArchiveURL error: &err];
++		}
++		if (saved) {
 +			unsigned long long bytes = [[[NSFileManager defaultManager] attributesOfItemAtPath: _mvkMeloNXArchiveURL.path error: nil] fileSize];
-+			NSLog(@"DIAGNOSTICS: Metal shader archive saved, %llu bytes; this session hits=%u, misses=%u, added=%u.",
-+				  bytes, _mvkMeloNXArchiveHits.load(), _mvkMeloNXArchiveMisses.load(), _mvkMeloNXArchiveAdds.load());
++			if (bytes >= kMVKMeloNXArchiveMaxBytes) { _mvkMeloNXArchiveFull = true; }
++			NSLog(@"DIAGNOSTICS: Metal shader archive saved, %llu bytes%s.", bytes, _mvkMeloNXArchiveFull.load() ? " (full: no more additions)" : "");
++			mvkMeloNXArchiveLogStats("this session");
 +		} else {
 +			NSLog(@"DIAGNOSTICS: Metal shader archive save failed (%@).", err.localizedDescription);
++			if (mvkMeloNXIsServiceError(err)) { mvkMeloNXArchiveDisable(@"the Metal compiler service failed while saving"); }
 +		}
++	}});
++}
++
++// Adds queued pipelines one at a time while no new pipelines are being compiled. Runs on the archive queue.
++static void mvkMeloNXArchiveDrain(uint32_t activity) {
++	bool added = false;
++	while (_mvkMeloNXArchivePending.count > 0) {
++		if (activity != _mvkMeloNXArchiveActivity.load()) { return; }	// the game is compiling again; a later drain continues
++		if (_mvkMeloNXArchiveDisabled || _mvkMeloNXArchiveFull) {
++			[_mvkMeloNXArchivePending removeAllObjects];
++			break;
++		}
++
++		id desc = [[_mvkMeloNXArchivePending objectAtIndex: 0] retain];
++		[_mvkMeloNXArchivePending removeObjectAtIndex: 0];
++		@autoreleasepool {
++			NSError* err = nil;
++			BOOL ok;
++			{
++				std::unique_lock<std::shared_mutex> guard(_mvkMeloNXArchiveLock);
++				if ([desc isKindOfClass: [MTLRenderPipelineDescriptor class]]) {
++					ok = [_mvkMeloNXArchive addRenderPipelineFunctionsWithDescriptor: (MTLRenderPipelineDescriptor*)desc error: &err];
++				} else {
++					ok = [_mvkMeloNXArchive addComputePipelineFunctionsWithDescriptor: (MTLComputePipelineDescriptor*)desc error: &err];
++				}
++			}
++			if (ok) {
++				_mvkMeloNXArchiveAdds++;
++				_mvkMeloNXArchiveAddFailures = 0;
++				added = true;
++			} else {
++				uint32_t failures = ++_mvkMeloNXArchiveAddFailures;
++				if (failures == 1) { NSLog(@"DIAGNOSTICS: Metal shader archive could not add a pipeline (%@).", err.localizedDescription); }
++				if (mvkMeloNXIsServiceError(err)) {
++					mvkMeloNXArchiveDisable(@"the Metal compiler service failed while adding a pipeline");
++				} else if (failures >= kMVKMeloNXMaxAddFailures) {
++					mvkMeloNXArchiveDisable([NSString stringWithFormat: @"%u additions in a row failed", failures]);
++				}
++			}
++		}
++		[desc release];
++	}
++	if (added) { mvkMeloNXArchiveScheduleSave(); }
++}
++
++// Queues a compiled pipeline for the archive. Additions start after 3 s without new compiles.
++static void mvkMeloNXArchiveQueueAdd(id descriptorCopy /* retained */) {
++	if ( !_mvkMeloNXArchiveReady || _mvkMeloNXArchiveDisabled || _mvkMeloNXArchiveFull ) {
++		[descriptorCopy release];
++		return;
++	}
++	uint32_t activity = ++_mvkMeloNXArchiveActivity;
++	dispatch_async(_mvkMeloNXArchiveQueue, ^{
++		if (_mvkMeloNXArchivePending.count < kMVKMeloNXMaxPending) {
++			[descriptorCopy setBinaryArchives: nil];
++			[_mvkMeloNXArchivePending addObject: descriptorCopy];
++		}
++		[descriptorCopy release];
++		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), _mvkMeloNXArchiveQueue, ^{ mvkMeloNXArchiveDrain(activity); });
 +	});
 +}
 +
-+static void mvkMeloNXArchiveAddRender(MTLRenderPipelineDescriptor* mtlRPLDesc) {
-+	MTLRenderPipelineDescriptor* descCopy = [mtlRPLDesc copy];		// retained
-+	descCopy.binaryArchives = nil;
-+	dispatch_async(_mvkMeloNXArchiveQueue, ^{
-+		NSError* err = nil;
-+		if ([_mvkMeloNXArchive addRenderPipelineFunctionsWithDescriptor: descCopy error: &err]) {
-+			_mvkMeloNXArchiveAdds++;
-+			mvkMeloNXArchiveScheduleSave();
-+		}
-+		[descCopy release];
-+	});
-+}
-+
-+static void mvkMeloNXArchiveAddCompute(MTLComputePipelineDescriptor* plDesc) {
-+	MTLComputePipelineDescriptor* descCopy = [plDesc copy];		// retained
-+	descCopy.binaryArchives = nil;
-+	dispatch_async(_mvkMeloNXArchiveQueue, ^{
-+		NSError* err = nil;
-+		if ([_mvkMeloNXArchive addComputePipelineFunctionsWithDescriptor: descCopy error: &err]) {
-+			_mvkMeloNXArchiveAdds++;
-+			mvkMeloNXArchiveScheduleSave();
-+		}
-+		[descCopy release];
-+	});
++// A compile that missed the archive is about to start: pause additions.
++static void mvkMeloNXArchiveNoteCompile() {
++	if (_mvkMeloNXArchiveReady && !_mvkMeloNXArchiveDisabled) { ++_mvkMeloNXArchiveActivity; }
 +}
 +
 +
@@ -146,25 +412,13 @@ index 33db654..9659ede 100644
  #pragma mark MVKRenderPipelineCompiler
  
  id<MTLRenderPipelineState> MVKRenderPipelineCompiler::newMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc) {
-+	id<MTLBinaryArchive> archive = mvkMeloNXArchive(getMTLDevice());
-+	if (archive) {
-+		MTLRenderPipelineDescriptor* lookupDesc = [mtlRPLDesc copy];		// retained
-+		lookupDesc.binaryArchives = @[archive];
-+		NSError* lookupErr = nil;
-+		id<MTLRenderPipelineState> hit = [getMTLDevice() newRenderPipelineStateWithDescriptor: lookupDesc
-+																						 options: MTLPipelineOptionFailOnBinaryArchiveMiss
-+																					  reflection: nil
-+																						   error: &lookupErr];	// retained
-+		[lookupDesc release];
-+		if (hit) {
-+			_mvkMeloNXArchiveHits++;
-+			return hit;
-+		}
-+		_mvkMeloNXArchiveMisses++;
-+	}
++	id<MTLRenderPipelineState> hit = mvkMeloNXArchiveLookupRender(getMTLDevice(), mtlRPLDesc);
++	if (hit) { return hit; }
 +
++	bool archiveOn = mvkMeloNXArchiveIfReady(getMTLDevice()) != nil;
++	if (archiveOn) { mvkMeloNXArchiveNoteCompile(); }
 +	id<MTLRenderPipelineState> compiled = newMTLRenderPipelineStateCompiled(mtlRPLDesc);
-+	if (archive && compiled) { mvkMeloNXArchiveAddRender(mtlRPLDesc); }
++	if (archiveOn && compiled) { mvkMeloNXArchiveQueueAdd([mtlRPLDesc copy]); }
 +	return compiled;
 +}
 +
@@ -172,29 +426,17 @@ index 33db654..9659ede 100644
  	unique_lock<mutex> lock(_completionLock);
  
  	compile(lock, ^{
-@@ -3015,6 +3143,29 @@ MVKRenderPipelineCompiler::~MVKRenderPipelineCompiler() {
+@@ -3015,6 +3397,17 @@ MVKRenderPipelineCompiler::~MVKRenderPipelineCompiler() {
  #pragma mark MVKComputePipelineCompiler
  
  id<MTLComputePipelineState> MVKComputePipelineCompiler::newMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc) {
-+	id<MTLBinaryArchive> archive = mvkMeloNXArchive(getMTLDevice());
-+	if (archive) {
-+		MTLComputePipelineDescriptor* lookupDesc = [plDesc copy];		// retained
-+		lookupDesc.binaryArchives = @[archive];
-+		NSError* lookupErr = nil;
-+		id<MTLComputePipelineState> hit = [getMTLDevice() newComputePipelineStateWithDescriptor: lookupDesc
-+																						   options: MTLPipelineOptionFailOnBinaryArchiveMiss
-+																						reflection: nil
-+																							 error: &lookupErr];	// retained
-+		[lookupDesc release];
-+		if (hit) {
-+			_mvkMeloNXArchiveHits++;
-+			return hit;
-+		}
-+		_mvkMeloNXArchiveMisses++;
-+	}
++	id<MTLComputePipelineState> hit = mvkMeloNXArchiveLookupCompute(getMTLDevice(), plDesc);
++	if (hit) { return hit; }
 +
++	bool archiveOn = mvkMeloNXArchiveIfReady(getMTLDevice()) != nil;
++	if (archiveOn) { mvkMeloNXArchiveNoteCompile(); }
 +	id<MTLComputePipelineState> compiled = newMTLComputePipelineStateCompiled(plDesc);
-+	if (archive && compiled) { mvkMeloNXArchiveAddCompute(plDesc); }
++	if (archiveOn && compiled) { mvkMeloNXArchiveQueueAdd([plDesc copy]); }
 +	return compiled;
 +}
 +
