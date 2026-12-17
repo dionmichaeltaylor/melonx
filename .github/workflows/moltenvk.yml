@@ -57,6 +57,20 @@ jobs:
           fi
           grep -rhoE "(IPHONEOS|TVOS|MACOSX)_DEPLOYMENT_TARGET = [0-9.]+" --include=project.pbxproj MoltenVK | sort | uniq -c
 
+      - name: Optimize release build settings
+        run: |
+          set -euo pipefail
+          # Release builds use -O2 without link-time optimization. Build MoltenVK and its dependencies
+          # (SPIRV-Cross, which translates every shader) with -O3 and thin LTO instead.
+          for proj in MoltenVK/ExternalDependencies.xcodeproj MoltenVK/MoltenVK/MoltenVK.xcodeproj MoltenVK/MoltenVKShaderConverter/MoltenVKShaderConverter.xcodeproj; do
+            f="$proj/project.pbxproj"
+            test -f "$f"
+            count="$(grep -c 'GCC_OPTIMIZATION_LEVEL = 2;' "$f" || true)"
+            if [ "$count" != "1" ]; then echo "Expected one release optimization setting in $f, found $count." >&2; exit 1; fi
+            perl -pi -e 's/^(\s*)GCC_OPTIMIZATION_LEVEL = 2;/$1GCC_OPTIMIZATION_LEVEL = 3;\n$1LLVM_LTO = YES_THIN;/' "$f"
+            grep -n 'GCC_OPTIMIZATION_LEVEL = 3;\|LLVM_LTO = YES_THIN;' "$f"
+          done
+
       - name: Apply MeloNX MoltenVK patches
         run: |
           set -euo pipefail
@@ -76,7 +90,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: MoltenVK/External
-          key: moltenvk-external-ios-${{ inputs.moltenvk_ref || 'v1.4.0' }}-${{ hashFiles('MoltenVK/ExternalRevisions/*') }}
+          # opt3-lto: dependencies built with the optimized settings below; changing them needs a new key.
+          key: moltenvk-external-ios-opt3-lto-${{ inputs.moltenvk_ref || 'v1.4.0' }}-${{ hashFiles('MoltenVK/ExternalRevisions/*') }}
 
       - name: Build dependencies
         run: |
