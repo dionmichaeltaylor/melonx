@@ -14689,3 +14689,419 @@ add_experimental_toggle(
     "Experimental, needs Adaptive Resolution: aim for the highest resolution the iPad can hold without overheating. Stops raising resolution once the iPad is warm, and if it gets hot, caps the session a little below the level that overheated and steps down gradually instead of dropping to 1x. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs", "DIAGNOSTICS: sustained resolution=")
+
+# Patch 117: Headroom Diagnostics (MELONX_HEADROOM_DIAG, default off). One log line every 5 seconds with
+# the costs the 3.0 headroom work needs measured before anything else is changed:
+# - busy-wait time per site (ms per second): the vsync loop's final spin, GPU query result waits, and the
+#   GPU thread waiting on the render thread for a resource or a compiled program;
+# - memory-tracking events per second: guest faults on protected pages (signal handler) and host-side checks;
+# - audio mixing (DSP) time per second;
+# - GPU command buffer submits and batched pipeline barriers per second;
+# - frame-interval spread: how many presented frames took about 16, 33, 50, 67-100 or over 100 ms, which shows
+#   uneven pacing at 30 fps even when the average is 30.
+# With the toggle off, each hook is one static bool check.
+(ROOT / "src/Ryujinx.Common/HeadroomDiagnostics.cs").write_text(
+    """using Ryujinx.Common.Logging;
+using System;
+using System.Diagnostics;
+using System.Threading;
+
+namespace Ryujinx.Common
+{
+    /// <summary>
+    /// Headroom Diagnostics (MELONX_HEADROOM_DIAG, default off): busy-wait time, memory-tracking events, audio DSP time,
+    /// GPU submits and barriers, and frame-interval spread, logged every 5 seconds.
+    /// </summary>
+    public static class HeadroomDiagnostics
+    {
+        public const int SpinVsync = 0;
+        public const int SpinGpuQuery = 1;
+        public const int SpinResource = 2;
+        public const int SpinProgram = 3;
+        private const int SpinSites = 4;
+
+        private static readonly string[] _spinNames = ["vsync", "gpu-query", "resource", "program"];
+
+        private const int ReportIntervalMs = 5000;
+
+        public static readonly bool Enabled = ReadEnabled();
+
+        private static readonly long[] _spinTicks = new long[SpinSites];
+        private static readonly long[] _spinWaits = new long[SpinSites];
+        private static readonly long[] _frameBuckets = new long[5];
+
+        private static long _guestFaults;
+        private static long _hostTrackingEvents;
+        private static long _audioNs;
+        private static long _audioRenders;
+        private static long _submits;
+        private static long _barriers;
+        private static long _lastPresent;
+        private static long _lastReport;
+        private static Timer _timer;
+
+        private static bool ReadEnabled()
+        {
+            bool enabled = Environment.GetEnvironmentVariable("MELONX_HEADROOM_DIAG") == "1";
+
+            Logger.Notice.Print(LogClass.Application, $"DIAGNOSTICS: headroom diagnostics={enabled}{(enabled ? " (busy-wait, memory tracking, audio, GPU submit and frame-interval report every 5 s)" : "")}.");
+
+            if (enabled)
+            {
+                _lastReport = Stopwatch.GetTimestamp();
+                _timer = new Timer(Report, null, ReportIntervalMs, ReportIntervalMs);
+            }
+
+            return enabled;
+        }
+
+        public static long BeginSpin()
+        {
+            return Enabled ? Stopwatch.GetTimestamp() : 0;
+        }
+
+        public static void EndSpin(int site, long start)
+        {
+            if (start != 0)
+            {
+                Interlocked.Add(ref _spinTicks[site], Stopwatch.GetTimestamp() - start);
+                Interlocked.Increment(ref _spinWaits[site]);
+            }
+        }
+
+        public static void CountTrackingEvent(bool guest)
+        {
+            if (Enabled)
+            {
+                if (guest)
+                {
+                    Interlocked.Increment(ref _guestFaults);
+                }
+                else
+                {
+                    Interlocked.Increment(ref _hostTrackingEvents);
+                }
+            }
+        }
+
+        public static void AddAudio(long nanoseconds)
+        {
+            if (Enabled)
+            {
+                Interlocked.Add(ref _audioNs, nanoseconds);
+                Interlocked.Increment(ref _audioRenders);
+            }
+        }
+
+        public static void CountSubmit()
+        {
+            if (Enabled)
+            {
+                Interlocked.Increment(ref _submits);
+            }
+        }
+
+        public static void CountBarrier()
+        {
+            if (Enabled)
+            {
+                Interlocked.Increment(ref _barriers);
+            }
+        }
+
+        public static void OnPresent()
+        {
+            if (!Enabled)
+            {
+                return;
+            }
+
+            long now = Stopwatch.GetTimestamp();
+            long last = Interlocked.Exchange(ref _lastPresent, now);
+
+            if (last == 0)
+            {
+                return;
+            }
+
+            double ms = (now - last) * 1000.0 / Stopwatch.Frequency;
+
+            int bucket = ms switch
+            {
+                < 25 => 0,
+                < 42 => 1,
+                < 58 => 2,
+                < 100 => 3,
+                _ => 4,
+            };
+
+            Interlocked.Increment(ref _frameBuckets[bucket]);
+        }
+
+        private static void Report(object _)
+        {
+            long now = Stopwatch.GetTimestamp();
+            double seconds = Math.Max(0.001, (now - Interlocked.Exchange(ref _lastReport, now)) / (double)Stopwatch.Frequency);
+
+            System.Text.StringBuilder spins = new();
+
+            for (int i = 0; i < SpinSites; i++)
+            {
+                long ticks = Interlocked.Exchange(ref _spinTicks[i], 0);
+                long waits = Interlocked.Exchange(ref _spinWaits[i], 0);
+
+                if (spins.Length != 0)
+                {
+                    spins.Append(", ");
+                }
+
+                spins.Append($"{_spinNames[i]}={ticks * 1000.0 / Stopwatch.Frequency / seconds:F1} ({waits / seconds:F0} waits)");
+            }
+
+            long guestFaults = Interlocked.Exchange(ref _guestFaults, 0);
+            long hostEvents = Interlocked.Exchange(ref _hostTrackingEvents, 0);
+            long audioNs = Interlocked.Exchange(ref _audioNs, 0);
+            long audioRenders = Interlocked.Exchange(ref _audioRenders, 0);
+            long submits = Interlocked.Exchange(ref _submits, 0);
+            long barriers = Interlocked.Exchange(ref _barriers, 0);
+
+            long[] frames = new long[_frameBuckets.Length];
+
+            for (int i = 0; i < frames.Length; i++)
+            {
+                frames[i] = Interlocked.Exchange(ref _frameBuckets[i], 0);
+            }
+
+            long totalFrames = Math.Max(1, frames[0] + frames[1] + frames[2] + frames[3] + frames[4]);
+
+            Logger.Notice.Print(LogClass.Application,
+                $"DIAGNOSTICS: headroom (per second over {seconds:F1} s): busy-wait ms {spins}; " +
+                $"memory tracking guest-faults={guestFaults / seconds:F0}, host-checks={hostEvents / seconds:F0}; " +
+                $"audio DSP={audioNs / 1_000_000.0 / seconds:F1} ms ({audioRenders / seconds:F0} renders); " +
+                $"GPU submits={submits / seconds:F0}, batched barriers={barriers / seconds:F0}; " +
+                $"frame intervals: ~16 ms={frames[0]}, ~33 ms={frames[1]}, ~50 ms={frames[2]}, 58-100 ms={frames[3]}, over 100 ms={frames[4]} " +
+                $"({frames[1] * 100.0 / totalFrames:F0}% on time at 30 fps).");
+        }
+    }
+}
+""",
+    encoding="utf-8",
+)
+# Busy-wait sites.
+replace_once(
+    "src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs",
+    """                        if (diff < _spinTicks)
+                        {
+                            PreciseSleepHelper.SpinWaitUntilTimePoint(PerformanceCounter.ElapsedTicks + diff);
+                        }
+""",
+    """                        if (diff < _spinTicks)
+                        {
+                            long spinStart = Ryujinx.Common.HeadroomDiagnostics.BeginSpin();
+                            PreciseSleepHelper.SpinWaitUntilTimePoint(PerformanceCounter.ElapsedTicks + diff);
+                            Ryujinx.Common.HeadroomDiagnostics.EndSpin(Ryujinx.Common.HeadroomDiagnostics.SpinVsync, spinStart);
+                        }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Queries/BufferedQuery.cs",
+    """                long startTicks = Stopwatch.GetTimestamp();
+                SpinWait spinWait = new();
+
+                while (WaitingForValue(data = Marshal.ReadInt64(_bufferMap)))
+                {
+                    if (Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds >= MaxQueryRetries)
+                    {
+                        Logger.Error?.Print(LogClass.Gpu, $"Error: Query result {_type} timed out. Took more than {MaxQueryRetries}ms.");
+                        return 0;
+                    }
+
+                    spinWait.SpinOnce(-1);
+                }
+""",
+    """                long startTicks = Stopwatch.GetTimestamp();
+                SpinWait spinWait = new();
+                bool waited = false;
+
+                while (WaitingForValue(data = Marshal.ReadInt64(_bufferMap)))
+                {
+                    waited = true;
+
+                    if (Stopwatch.GetElapsedTime(startTicks).TotalMilliseconds >= MaxQueryRetries)
+                    {
+                        Logger.Error?.Print(LogClass.Gpu, $"Error: Query result {_type} timed out. Took more than {MaxQueryRetries}ms.");
+                        return 0;
+                    }
+
+                    spinWait.SpinOnce(-1);
+                }
+
+                if (waited && Ryujinx.Common.HeadroomDiagnostics.Enabled)
+                {
+                    Ryujinx.Common.HeadroomDiagnostics.EndSpin(Ryujinx.Common.HeadroomDiagnostics.SpinGpuQuery, startTicks);
+                }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedHelpers.cs",
+    """        public static void SpinUntilNonNull<T>(ref T obj) where T : class
+        {
+            Span<SpinWait> spinWait = stackalloc SpinWait[1];
+
+            while (obj == null)
+            {
+                spinWait[0].SpinOnce(-1);
+            }
+        }
+
+        public static void SpinUntilExchange(ref int target, int value, int comparand)
+        {
+            Span<SpinWait> spinWait = stackalloc SpinWait[1];
+
+            while (Interlocked.CompareExchange(ref target, value, comparand) != comparand)
+            {
+                spinWait[0].SpinOnce(-1);
+            }
+        }
+""",
+    """        public static void SpinUntilNonNull<T>(ref T obj) where T : class
+        {
+            if (obj != null)
+            {
+                return;
+            }
+
+            Span<SpinWait> spinWait = stackalloc SpinWait[1];
+            long start = Ryujinx.Common.HeadroomDiagnostics.BeginSpin();
+
+            while (obj == null)
+            {
+                spinWait[0].SpinOnce(-1);
+            }
+
+            Ryujinx.Common.HeadroomDiagnostics.EndSpin(Ryujinx.Common.HeadroomDiagnostics.SpinResource, start);
+        }
+
+        public static void SpinUntilExchange(ref int target, int value, int comparand)
+        {
+            if (Interlocked.CompareExchange(ref target, value, comparand) == comparand)
+            {
+                return;
+            }
+
+            Span<SpinWait> spinWait = stackalloc SpinWait[1];
+            long start = Ryujinx.Common.HeadroomDiagnostics.BeginSpin();
+
+            while (Interlocked.CompareExchange(ref target, value, comparand) != comparand)
+            {
+                spinWait[0].SpinOnce(-1);
+            }
+
+            Ryujinx.Common.HeadroomDiagnostics.EndSpin(Ryujinx.Common.HeadroomDiagnostics.SpinResource, start);
+        }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/Resources/ProgramQueue.cs",
+    """        public void WaitForProgram(ThreadedProgram program)
+        {
+            Span<SpinWait> spinWait = stackalloc SpinWait[1];
+
+            while (!program.Compiled)
+            {
+                ProcessQueue();
+
+                if (!program.Compiled)
+                {
+                    spinWait[0].SpinOnce(-1);
+                }
+            }
+        }
+""",
+    """        public void WaitForProgram(ThreadedProgram program)
+        {
+            Span<SpinWait> spinWait = stackalloc SpinWait[1];
+            long start = program.Compiled ? 0 : Ryujinx.Common.HeadroomDiagnostics.BeginSpin();
+
+            while (!program.Compiled)
+            {
+                ProcessQueue();
+
+                if (!program.Compiled)
+                {
+                    spinWait[0].SpinOnce(-1);
+                }
+            }
+
+            Ryujinx.Common.HeadroomDiagnostics.EndSpin(Ryujinx.Common.HeadroomDiagnostics.SpinProgram, start);
+        }
+""",
+)
+# Memory tracking events.
+replace_once(
+    "src/Ryujinx.Memory/Tracking/MemoryTracking.cs",
+    """            // Look up the virtual region using the region list.
+            // Signal up the chain to relevant handles.
+
+            bool shouldThrow = false;
+""",
+    """            // Look up the virtual region using the region list.
+            // Signal up the chain to relevant handles.
+
+            Ryujinx.Common.HeadroomDiagnostics.CountTrackingEvent(guest);
+
+            bool shouldThrow = false;
+""",
+)
+# Audio DSP time.
+replace_once(
+    "src/Ryujinx.Audio/Renderer/Dsp/AudioProcessor.cs",
+    """                    long elapsedTime = endTicks - startTicks;
+""",
+    """                    long elapsedTime = endTicks - startTicks;
+
+                    Ryujinx.Common.HeadroomDiagnostics.AddAudio(elapsedTime);
+""",
+)
+# GPU submits and barriers.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/CommandBufferPool.cs",
+    """                            _api.QueueSubmit(_queue, 1, in sInfo, entry.Fence.GetUnsafe()).ThrowOnError();
+""",
+    """                            _api.QueueSubmit(_queue, 1, in sInfo, entry.Fence.GetUnsafe()).ThrowOnError();
+                            Ryujinx.Common.HeadroomDiagnostics.CountSubmit();
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/BarrierBatch.cs",
+    """                    _gd.Api.CmdPipelineBarrier(
+                        cbs.CommandBuffer,
+                        srcStageFlags,
+""",
+    """                    Ryujinx.Common.HeadroomDiagnostics.CountBarrier();
+
+                    _gd.Api.CmdPipelineBarrier(
+                        cbs.CommandBuffer,
+                        srcStageFlags,
+""",
+)
+# Frame intervals.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            _gd.RegisterPresentationTexture(view);
+            _gd.PipelineInternal.AutoFlush.Present();
+""",
+    """            _gd.RegisterPresentationTexture(view);
+            _gd.PipelineInternal.AutoFlush.Present();
+            Ryujinx.Common.HeadroomDiagnostics.OnPresent();
+""",
+)
+add_experimental_toggle(
+    "MELONX_HEADROOM_DIAG",
+    "experimentalHeadroomDiagnostics",
+    "Headroom Diagnostics",
+    "gauge.with.dots.needle.33percent",
+    "Diagnostics: every 5 seconds, log busy-wait time, memory-tracking faults, audio mixing time, GPU submits and how evenly frames are paced. Small overhead; turn off for normal play. Relaunch the app after changing it.",
+)
+assert_contains("src/Ryujinx.Common/HeadroomDiagnostics.cs", "DIAGNOSTICS: headroom diagnostics=")
+assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "HeadroomDiagnostics.OnPresent();")
