@@ -15313,3 +15313,113 @@ add_experimental_toggle(
     "Experimental: when the emulator waits on the GPU or on another thread for more than 0.1 ms, sleep in short steps instead of keeping a CPU core busy. Less heat for the same work. Relaunch the app after changing it.",
 )
 assert_contains("src/Ryujinx.Common/SleepWaits.cs", "DIAGNOSTICS: sleep while waiting=")
+
+# Patch 119: Background Threads on Efficiency Cores (MELONX_BACKGROUND_QOS, default off). The game-critical
+# threads (guest CPU, GPU, render) already run at user-interactive QoS. Threads whose work nothing waits on
+# still run at default QoS and can take a performance core from them and add heat: the log writer, the shader
+# cache disk writer and the PPTC disk writer. With the toggle on, these threads ask for utility QoS, which iOS
+# schedules mostly on the efficiency cores. Shader and pipeline compile threads are left alone, since a game can
+# be waiting on them (a slower compile is a longer stutter). The log writer starts before a game does, so it
+# switches on its next message after the game starts with the toggle on.
+replace_once(
+    "src/Ryujinx.Common/Utilities/GameThreadQos.cs",
+    """        public static void Apply(string kind)
+        {""",
+    """        private const int QosClassUtility = 0x11;
+
+        /// <summary>
+        /// Set at game start from MELONX_BACKGROUND_QOS, for threads that start before the toggle's variable is set (the log writer).
+        /// </summary>
+        public static volatile bool BackgroundRequested;
+
+        public static void ConfigureBackground()
+        {
+            BackgroundRequested = Environment.GetEnvironmentVariable("MELONX_BACKGROUND_QOS") == "1";
+            Logger.Notice.Print(LogClass.Application, $"DIAGNOSTICS: background threads on efficiency cores={BackgroundRequested}.");
+        }
+
+        /// <summary>
+        /// Background Threads on Efficiency Cores (MELONX_BACKGROUND_QOS, default off): threads whose work nothing waits on
+        /// ask for utility QoS.
+        /// </summary>
+        public static void ApplyBackground(string kind)
+        {
+            if (!(OperatingSystem.IsIOS() || OperatingSystem.IsMacOS() || OperatingSystem.IsMacCatalyst()) ||
+                Environment.GetEnvironmentVariable("MELONX_BACKGROUND_QOS") != "1")
+            {
+                return;
+            }
+
+            int result = pthread_set_qos_class_self_np(QosClassUtility, 0);
+
+            Logger.Notice.Print(LogClass.Application, $"DIAGNOSTICS: background thread QoS utility for {kind} thread ({(result == 0 ? "applied" : $"failed, error {result}")}).");
+        }
+
+        public static void Apply(string kind)
+        {""",
+)
+replace_once(
+    "src/Ryujinx.Common/Logging/Targets/AsyncLogTargetWrapper.cs",
+    """            _messageThread = new Thread(() =>
+            {
+                while (!_messageQueue.IsCompleted)""",
+    """            _messageThread = new Thread(() =>
+            {
+                bool backgroundQosApplied = false;
+
+                while (!_messageQueue.IsCompleted)""",
+)
+replace_once(
+    "src/Ryujinx.Common/Logging/Targets/AsyncLogTargetWrapper.cs",
+    """                        LogEventArgs item = _messageQueue.Take();
+""",
+    """                        LogEventArgs item = _messageQueue.Take();
+
+                        if (!backgroundQosApplied && Ryujinx.Common.Utilities.GameThreadQos.BackgroundRequested)
+                        {
+                            backgroundQosApplied = true;
+                            Ryujinx.Common.Utilities.GameThreadQos.ApplyBackground("log writer");
+                        }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """            AdaptiveResolution.Configure();
+""",
+    """            AdaptiveResolution.Configure();
+            Ryujinx.Common.Utilities.GameThreadQos.ConfigureBackground();
+""",
+)
+replace_once(
+    "src/Ryujinx.Common/AsyncWorkQueue.cs",
+    """        private void DoWork()
+        {
+            try
+            {""",
+    """        private void DoWork()
+        {
+            if (Thread.CurrentThread.Name == "GPU.BackgroundDiskCacheWriter")
+            {
+                Ryujinx.Common.Utilities.GameThreadQos.ApplyBackground("shader cache writer");
+            }
+
+            try
+            {""",
+)
+replace_once(
+    "src/ARMeilleure/Translation/PTC/PtcProfiler.cs",
+    """            => new Thread(PreSave) { Name = "Ptc.DiskWriter" }.Start();""",
+    """            => new Thread(() =>
+            {
+                Ryujinx.Common.Utilities.GameThreadQos.ApplyBackground("PPTC profile writer");
+                PreSave();
+            }) { Name = "Ptc.DiskWriter" }.Start();""",
+)
+add_experimental_toggle(
+    "MELONX_BACKGROUND_QOS",
+    "experimentalBackgroundQos",
+    "Background Threads on Efficiency Cores",
+    "leaf",
+    "Experimental: run the log writer and the shader-cache and PPTC disk writers on the iPad's efficiency cores, so they don't take a fast core from the game. Shader compiling is not moved. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Common/Utilities/GameThreadQos.cs", "DIAGNOSTICS: background threads on efficiency cores=")

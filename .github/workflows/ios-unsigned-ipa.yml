@@ -158,6 +158,7 @@ jobs:
           grep -q "DIAGNOSTICS: sustained resolution=" source/src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs
           grep -q "DIAGNOSTICS: headroom diagnostics=" source/src/Ryujinx.Common/HeadroomDiagnostics.cs
           grep -q "DIAGNOSTICS: sleep while waiting=" source/src/Ryujinx.Common/SleepWaits.cs
+          grep -q "DIAGNOSTICS: background threads on efficiency cores=" source/src/Ryujinx.Common/Utilities/GameThreadQos.cs
           grep -q 'BackgroundCompilationScheduler.EndLoadingPhase();' source/src/Ryujinx.Graphics.Vulkan/Window.cs
           grep -q '_shaderQueue = new("Shader", 1, demandWorkerCount: 1, elevateLeadDemandWorker: false);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
           grep -q '_pipelineQueue = new("Pipeline", 1, demandWorkerCount: PipelineDemandWorkerCount);' source/src/Ryujinx.Graphics.Vulkan/BackgroundCompilationScheduler.cs
