@@ -14225,3 +14225,15 @@ replace_once(
 """,
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/MoltenVK/MVKInitialization.cs", "DIAGNOSTICS: MoltenVK library {Path.GetFileName(path)}")
+
+# Patch 113: Metal Shader Archive toggle (MELONX_METAL_ARCHIVE, default off). Read by the Own MoltenVK
+# build (patch 0002 in scripts/moltenvk-patches): pipelines are looked up in a Metal binary archive in
+# Library/Caches before compiling and added to it after. The stock MoltenVK ignores the variable.
+# MoltenVK reads it once per app launch.
+add_experimental_toggle(
+    "MELONX_METAL_ARCHIVE",
+    "experimentalMetalArchive",
+    "Metal Shader Archive",
+    "archivebox",
+    "Experimental, Own MoltenVK test IPA only: saves compiled Metal pipelines to a cache and loads them from it next time, instead of compiling them again. The first run fills the cache; later runs should stutter less. The stock MoltenVK ignores this. Applies after restarting the app.",
+)
