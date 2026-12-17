@@ -47,7 +47,7 @@ device with the same scene, all toggles off then all on, relaunching for startup
 | 16 | Heat-aware pacing: step resolution down at "Fair" before iOS throttles at "Serious" | Planned |
 | 17 | Async shaders: skip a draw until its pipeline is ready (brief pop-in instead of a freeze) | Research |
 | 18 | Hot-function JIT re-optimisation for guest CPU code. See the JIT notes below: measure call overhead first, then inline small hot functions | Research (large) |
-| 31 | Fast Yield: skip guest yields that cannot switch threads (BOTW makes 100-130k per second) | Built, toggle off (`MELONX_FAST_YIELD`) |
+| 31 | Fast Yield: skip guest yields that cannot switch threads. Measured in build 145: BOTW makes no plain yields in gameplay (about 3,400 timed sleeps per second instead), so it has no effect there; check AoC | Built, toggle off (`MELONX_FAST_YIELD`) |
 
 ## 4. Picture quality on the TV
 
@@ -110,7 +110,7 @@ The callee also loads its registers from the context in its prologue and stores 
 2. Prototype "Inline Small Functions" at first compile, behind a toggle, with no tiering. It is simpler, and JIT Warm Start already pre-translates functions at boot.
 3. Add tiering (hit counters and a background recompile) only if inlining everything at first compile costs too much compile time or code memory.
 
-**Cheaper CPU win found in the same profile:** 100-130k `SleepThread` calls per second. Each takes the kernel-wide lock and reschedules all four cores. Fast Yield (item 31) skips the cases that cannot switch threads.
+**Yields, corrected:** the old profile's 100-130k `SleepThread` figure was a running total, not a per-second rate. Fast Yield's counters (build 145) show BOTW makes no plain yields during gameplay, only about 3,400 timed sleeps per second, so Fast Yield (item 31) has nothing to skip there.
 
 ## Suggested order
 
