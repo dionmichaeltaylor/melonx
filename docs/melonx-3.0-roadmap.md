@@ -23,18 +23,18 @@ device with the same scene, all toggles off then all on, relaunching for startup
 | 2 | Docked 1080p at a stable 30 fps: Fine Resolution Steps, adaptive resolution | Done (141); AoC holds 1.5x, BOTW limited by the GPU thread |
 | 3 | TV Output 1080p (swapchain capped at 1080p on a 4K TV, TV upscales) | Done (143) |
 | 4 | Profiling diagnostics switched off once to recover their overhead | Done (143) |
-| 5 | GPU-thread binding rewrite: per-slot buffer lookup cache, rebuild only changed vertex buffers, skip texture handle reads that cannot have changed | In progress (finer timers in 143) |
-| 6 | Own MoltenVK build: baseline (stock 1.4.0) in an IPA behind an "Own MoltenVK Build" toggle | In progress (CI workflow) |
+| 5 | GPU-thread binding rewrite: per-slot buffer lookup cache, rebuild only changed vertex buffers, skip texture handle reads that cannot have changed | In progress: Skip Unchanged Buffer Binds (147) skips 30-50k binds/s but uniform cost barely fell; Per-Slot Uniform Rebinds (148) binds only the slots that changed |
+| 6 | Own MoltenVK build (1.4.0, -O3, host-allocation buffer fix) packaged as a separate test IPA | Done (146-147): BOTW plays at about 29.2 fps with no MoltenVK errors |
 | 7 | Graduate proven toggles to defaults, BOTW and AoC profiles | Planned (last step) |
 
 ## 2. Own MoltenVK (after the baseline matches stock on device)
 
 | # | Item | Status |
 |---|------|--------|
-| 8 | Metal binary archive: compiled pipelines saved and reloaded in later sessions | Planned |
-| 9 | Optimised build settings: full optimisation, internal logging and tracking compiled out | Planned |
+| 8 | Metal binary archive: compiled pipelines saved and reloaded in later sessions | Shelved (147): an iOS save failure lost the 103 MB archive and the next launch loaded 4.9 MB; demand compiles still stalled |
+| 9 | Optimised build settings: full optimisation, internal logging and tracking compiled out | Partly done (147): -O3; LTO breaks the xcframework packaging |
 | 10 | Leaner path for frequent buffer (uniform) changes | Planned |
-| 11 | Memoryless tile attachments for transient depth/intermediate images | Research |
+| 11 | Memoryless tile attachments and don't-care stores for transient depth/intermediate images. Logs show 23-37 render passes per frame in BOTW; measure with Fewer GPU Submits (36) first | Research |
 | 12 | Newer MoltenVK releases behind the toggle | Planned |
 
 ## 3. Emulator performance
@@ -44,10 +44,16 @@ device with the same scene, all toggles off then all on, relaunching for startup
 | 13 | BOTW blocking gen2 GC pauses (25-107 ms, `concurrent=False`): check the memory-load trigger and move them to background GC | Research |
 | 14 | Async GPU readback (Lichii: about +17%) | Planned |
 | 15 | Reuse per-frame render targets instead of recreating them | Planned |
-| 16 | Heat-aware pacing: step resolution down at "Fair" before iOS throttles at "Serious" | Planned |
+| 16 | Heat-aware pacing: Sustained Resolution stops rises at Fair, caps the session 2 steps below the level that reached Serious and steps down gradually (no 2.0x to 1.0x drop) | Built in 148, toggle off (`MELONX_SUSTAINED_RESOLUTION`) |
 | 17 | Async shaders: skip a draw until its pipeline is ready (brief pop-in instead of a freeze) | Research |
 | 18 | Hot-function JIT re-optimisation for guest CPU code. See the JIT notes below: measure call overhead first, then inline small hot functions | Research (large) |
 | 31 | Fast Yield: skip guest yields that cannot switch threads. Measured in build 145: BOTW makes no plain yields in gameplay (about 3,400 timed sleeps per second instead), so it has no effect there; check AoC | Built, toggle off (`MELONX_FAST_YIELD`) |
+| 32 | Per-Slot Uniform Rebinds: when a draw changes some uniform buffer slots, bind only those; shader changes, compute work and buffer-cache changes still rebind everything | Built in 148, toggle off (`MELONX_PER_SLOT_UNIFORMS`) |
+| 33 | Headroom Diagnostics: busy-wait ms per site, memory-tracking faults, audio DSP time, GPU submits and barriers, frame-interval spread, every 5 s | Built in 148, toggle off (`MELONX_HEADROOM_DIAG`) |
+| 34 | Sleep While Waiting: GPU query, resource and program waits spin 0.1 ms then sleep in 0.05 ms steps; the vsync loop sleeps instead of spinning its last 2 ms. (The kernel timer already sleeps on iOS) | Built in 148, toggle off (`MELONX_SLEEP_WAITS`) |
+| 35 | Background Threads on Efficiency Cores: log writer, shader-cache writer and PPTC writer at utility QoS. Game threads were already user-interactive (Game Thread QoS); compile threads stay put | Built in 148, toggle off (`MELONX_BACKGROUND_QOS`) |
+| 36 | Fewer GPU Submits: submit on render-target change after 4 ms instead of 1 ms (BOTW: about 20 command buffers per frame) | Built in 148, toggle off (`MELONX_FEWER_SUBMITS`) |
+| 37 | Checked, nothing to build: BC textures are already decoded by the GPU (MeloNX asks Metal; no software-decoding line in the logs); anisotropic filtering is on auto; GC tuning already exists as Larger GC Nursery, Relaxed GC Memory and Low-Latency GC | Done |
 
 ## 4. Picture quality on the TV
 
@@ -114,11 +120,13 @@ The callee also loads its registers from the context in its prologue and stores 
 
 ## Suggested order
 
-1. GPU-thread rewrite (5).
-2. MoltenVK baseline (6), then the binary archive (8) and optimised build (9).
+1. Test batch 148 with Headroom Diagnostics: Sustained Resolution (16), Per-Slot Uniform Rebinds (32), Sleep While Waiting (34), Fewer GPU Submits (36).
+2. Render-pass work in our MoltenVK build (11), guided by the submit and render-pass counts.
 3. GC pause investigation (13).
 4. TV picture profile and automatic docked mode (19, 20).
 5. Async readback and render-target reuse (14, 15).
 6. Graduate toggles into 3.0 defaults (7).
+
+Tip from the build 147 logs: Render Thread Spin Wait was on. It keeps the render thread spinning while the iPad is Nominal or Fair, which is heat. Try it off along with Sleep While Waiting.
 
 Everything else lands along the way, each behind its own toggle.
