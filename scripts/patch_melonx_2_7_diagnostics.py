@@ -14237,3 +14237,99 @@ add_experimental_toggle(
     "archivebox",
     "Experimental, Own MoltenVK test IPA only: saves compiled Metal pipelines to a cache and loads them from it next time, instead of compiling them again. The first run fills the cache; later runs should stutter less. The stock MoltenVK ignores this. Applies after restarting the app.",
 )
+
+# Patch 114: Skip Unchanged Buffer Binds (MELONX_SKIP_UNCHANGED_BINDS, default off). Binding any
+# uniform or vertex buffer marks the whole set dirty, and the next draw looks up and rebinds every
+# uniform buffer in every shader stage (or every vertex buffer). BOTW logs show about 100k uniform
+# rebinds per second, the largest GPU-thread cost in that game. Games often bind the same memory again;
+# with the toggle on, a bind of exactly the same range (and stride and divisor for vertex buffers) as
+# the slot already holds leaves the set clean. Buffer data written in place is still synchronized on
+# every draw, and buffer-cache changes still force a full rebind. With Buffer Path Profiling on, the
+# report counts skipped binds per second.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int UniformRebinds = 10;
+        private const int CounterCount = 11;
+""",
+    """        public const int UniformRebinds = 10;
+        public const int UniformBindsSkipped = 11;
+        public const int VertexBindsSkipped = 12;
+        private const int CounterCount = 13;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    "uniform-rebinds={PerSecond(UniformRebinds):F0}.\";",
+    "uniform-rebinds={PerSecond(UniformRebinds):F0}, unchanged binds skipped: uniform={PerSecond(UniformBindsSkipped):F0}, vertex={PerSecond(VertexBindsSkipped):F0}.\";",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """        public void SetVertexBuffer(int index, ulong gpuVa, ulong size, int stride, int divisor)
+        {
+            MultiRange range = _channel.MemoryManager.Physical.BufferCache.TranslateAndCreateBuffer(_channel.MemoryManager, gpuVa, size, BufferStage.VertexBuffer);
+""",
+    """        public void SetVertexBuffer(int index, ulong gpuVa, ulong size, int stride, int divisor)
+        {
+            MultiRange range = _channel.MemoryManager.Physical.BufferCache.TranslateAndCreateBuffer(_channel.MemoryManager, gpuVa, size, BufferStage.VertexBuffer);
+
+            if (SkipUnchangedBinds &&
+                !range.IsUnmapped &&
+                (_vertexBuffersEnableMask & (1u << index)) != 0 &&
+                _vertexBuffers[index].Stride == stride &&
+                _vertexBuffers[index].Divisor == divisor &&
+                _vertexBuffers[index].Range.Equals(range))
+            {
+                GpuThreadProfiler.CountBuffer(GpuThreadProfiler.VertexBindsSkipped);
+                return;
+            }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            MultiRange range = _channel.MemoryManager.Physical.BufferCache.TranslateAndCreateBuffer(_channel.MemoryManager, gpuVa, size, BufferStageUtils.FromShaderStage(stage));
+
+            _gpUniformBuffers[stage].SetBounds(index, range);
+            _gpUniformBuffersDirty = true;
+        }
+""",
+    """            MultiRange range = _channel.MemoryManager.Physical.BufferCache.TranslateAndCreateBuffer(_channel.MemoryManager, gpuVa, size, BufferStageUtils.FromShaderStage(stage));
+
+            if (SkipUnchangedBinds)
+            {
+                ref BufferBounds current = ref _gpUniformBuffers[stage].Buffers[index];
+
+                if (!range.IsUnmapped && current.Flags == BufferUsageFlags.None && current.Range.Equals(range))
+                {
+                    GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformBindsSkipped);
+                    return;
+                }
+            }
+
+            _gpUniformBuffers[stage].SetBounds(index, range);
+            _gpUniformBuffersDirty = true;
+        }
+
+        /// <summary>
+        /// Skip Unchanged Buffer Binds (MELONX_SKIP_UNCHANGED_BINDS, default off): a uniform or vertex buffer bind of exactly
+        /// what the slot already holds does not mark the bindings dirty.
+        /// </summary>
+        private static readonly bool SkipUnchangedBinds = ReadSkipUnchangedBinds();
+
+        private static bool ReadSkipUnchangedBinds()
+        {
+            bool enabled = Environment.GetEnvironmentVariable("MELONX_SKIP_UNCHANGED_BINDS") == "1";
+
+            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: buffer flags skip-unchanged-binds={enabled}.");
+
+            return enabled;
+        }
+""",
+)
+add_experimental_toggle(
+    "MELONX_SKIP_UNCHANGED_BINDS",
+    "experimentalSkipUnchangedBinds",
+    "Skip Unchanged Buffer Binds",
+    "arrow.triangle.2.circlepath",
+    "Experimental: when a game binds the same uniform or vertex buffer memory that is already bound, don't rebind every buffer on the next draw. Uniform rebinds are the largest GPU-thread cost in BOTW. Buffer contents still update every draw. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "DIAGNOSTICS: buffer flags skip-unchanged-binds=")
