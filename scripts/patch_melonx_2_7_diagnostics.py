@@ -15105,3 +15105,211 @@ add_experimental_toggle(
 )
 assert_contains("src/Ryujinx.Common/HeadroomDiagnostics.cs", "DIAGNOSTICS: headroom diagnostics=")
 assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "HeadroomDiagnostics.OnPresent();")
+
+# Patch 118: Sleep While Waiting (MELONX_SLEEP_WAITS, default off). Several emulator waits busy-loop on a
+# CPU core until something happens: the GPU thread waiting for a GPU query result (occlusion queries) or for
+# the render thread to create a resource or compile a program, and the vsync loop's final stretch before each
+# 60 Hz tick. A busy loop keeps a fast core at full power doing nothing, which is heat the iPad then can't
+# spend on resolution. With the toggle on, each of these waits still spins for its first 0.1 ms (most waits
+# end sooner, so their latency is unchanged), then sleeps in short (about 0.05 ms) steps; the vsync loop
+# sleeps until about 0.06 ms before the tick instead of spinning for up to 2 ms. Headroom Diagnostics shows
+# the busy-wait time per site with the toggle off and on.
+(ROOT / "src/Ryujinx.Common/SleepWaits.cs").write_text(
+    """using Ryujinx.Common.Logging;
+using Ryujinx.Common.PreciseSleep;
+using System;
+using System.Diagnostics;
+using System.Threading;
+
+namespace Ryujinx.Common
+{
+    /// <summary>
+    /// Sleep While Waiting (MELONX_SLEEP_WAITS, default off): busy-waits spin for 0.1 ms, then sleep in short steps.
+    /// </summary>
+    public static class SleepWaits
+    {
+        private const long SleepStepNanoseconds = 50_000;
+        private const long VsyncSpinNanoseconds = 60_000;
+
+        private static readonly long _spinLimitTicks = Stopwatch.Frequency / 10_000; // 0.1 ms
+
+        public static readonly bool Enabled = ReadEnabled();
+
+        private static bool ReadEnabled()
+        {
+            bool enabled = Environment.GetEnvironmentVariable("MELONX_SLEEP_WAITS") == "1";
+
+            Logger.Notice.Print(LogClass.Application, $"DIAGNOSTICS: sleep while waiting={enabled}{(enabled ? " (busy-waits spin 0.1 ms, then sleep in 0.05 ms steps)" : "")}.");
+
+            return enabled;
+        }
+
+        /// <summary>
+        /// Start time for a wait, or 0 when the toggle is off.
+        /// </summary>
+        public static long Begin()
+        {
+            return Enabled ? Stopwatch.GetTimestamp() : 0;
+        }
+
+        /// <summary>
+        /// Sleeps for a short step if the wait that started at <paramref name="start"/> has spun for longer than 0.1 ms.
+        /// </summary>
+        /// <returns>True if it slept, false if the caller should spin as usual</returns>
+        public static bool TrySleep(long start)
+        {
+            if (start == 0 || Stopwatch.GetTimestamp() - start < _spinLimitTicks)
+            {
+                return false;
+            }
+
+            Nanosleep.Sleep(SleepStepNanoseconds);
+
+            return true;
+        }
+
+        /// <summary>
+        /// Waits until <paramref name="timePoint"/> (in <see cref="PerformanceCounter"/> ticks), sleeping until shortly before it.
+        /// </summary>
+        public static void SleepUntilTimePoint(long timePoint)
+        {
+            long now;
+
+            while ((now = PerformanceCounter.ElapsedTicks) < timePoint)
+            {
+                long remainingNs = (timePoint - now) * 1_000_000 / PerformanceCounter.TicksPerMillisecond;
+
+                if (remainingNs > VsyncSpinNanoseconds)
+                {
+                    Nanosleep.Sleep(remainingNs - VsyncSpinNanoseconds / 2);
+                }
+                else
+                {
+                    Thread.SpinWait(5);
+                }
+            }
+        }
+    }
+}
+""",
+    encoding="utf-8",
+)
+replace_once(
+    "src/Ryujinx.HLE/HOS/Services/SurfaceFlinger/SurfaceFlinger.cs",
+    """                            PreciseSleepHelper.SpinWaitUntilTimePoint(PerformanceCounter.ElapsedTicks + diff);
+                            Ryujinx.Common.HeadroomDiagnostics.EndSpin(""",
+    """                            if (Ryujinx.Common.SleepWaits.Enabled)
+                            {
+                                Ryujinx.Common.SleepWaits.SleepUntilTimePoint(PerformanceCounter.ElapsedTicks + diff);
+                            }
+                            else
+                            {
+                                PreciseSleepHelper.SpinWaitUntilTimePoint(PerformanceCounter.ElapsedTicks + diff);
+                            }
+
+                            Ryujinx.Common.HeadroomDiagnostics.EndSpin(""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Queries/BufferedQuery.cs",
+    """                        Logger.Error?.Print(LogClass.Gpu, $"Error: Query result {_type} timed out. Took more than {MaxQueryRetries}ms.");
+                        return 0;
+                    }
+
+                    spinWait.SpinOnce(-1);
+                }
+
+                if (waited &&""",
+    """                        Logger.Error?.Print(LogClass.Gpu, $"Error: Query result {_type} timed out. Took more than {MaxQueryRetries}ms.");
+                        return 0;
+                    }
+
+                    if (!Ryujinx.Common.SleepWaits.Enabled || !Ryujinx.Common.SleepWaits.TrySleep(startTicks))
+                    {
+                        spinWait.SpinOnce(-1);
+                    }
+                }
+
+                if (waited &&""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedHelpers.cs",
+    """            Span<SpinWait> spinWait = stackalloc SpinWait[1];
+            long start = Ryujinx.Common.HeadroomDiagnostics.BeginSpin();
+
+            while (obj == null)
+            {
+                spinWait[0].SpinOnce(-1);
+            }
+""",
+    """            Span<SpinWait> spinWait = stackalloc SpinWait[1];
+            long start = Ryujinx.Common.HeadroomDiagnostics.BeginSpin();
+            long sleepStart = Ryujinx.Common.SleepWaits.Begin();
+
+            while (obj == null)
+            {
+                if (!Ryujinx.Common.SleepWaits.TrySleep(sleepStart))
+                {
+                    spinWait[0].SpinOnce(-1);
+                }
+            }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/ThreadedHelpers.cs",
+    """            Span<SpinWait> spinWait = stackalloc SpinWait[1];
+            long start = Ryujinx.Common.HeadroomDiagnostics.BeginSpin();
+
+            while (Interlocked.CompareExchange(ref target, value, comparand) != comparand)
+            {
+                spinWait[0].SpinOnce(-1);
+            }
+""",
+    """            Span<SpinWait> spinWait = stackalloc SpinWait[1];
+            long start = Ryujinx.Common.HeadroomDiagnostics.BeginSpin();
+            long sleepStart = Ryujinx.Common.SleepWaits.Begin();
+
+            while (Interlocked.CompareExchange(ref target, value, comparand) != comparand)
+            {
+                if (!Ryujinx.Common.SleepWaits.TrySleep(sleepStart))
+                {
+                    spinWait[0].SpinOnce(-1);
+                }
+            }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.GAL/Multithreading/Resources/ProgramQueue.cs",
+    """            long start = program.Compiled ? 0 : Ryujinx.Common.HeadroomDiagnostics.BeginSpin();
+
+            while (!program.Compiled)
+            {
+                ProcessQueue();
+
+                if (!program.Compiled)
+                {
+                    spinWait[0].SpinOnce(-1);
+                }
+            }
+""",
+    """            long start = program.Compiled ? 0 : Ryujinx.Common.HeadroomDiagnostics.BeginSpin();
+            long sleepStart = program.Compiled ? 0 : Ryujinx.Common.SleepWaits.Begin();
+
+            while (!program.Compiled)
+            {
+                ProcessQueue();
+
+                if (!program.Compiled && !Ryujinx.Common.SleepWaits.TrySleep(sleepStart))
+                {
+                    spinWait[0].SpinOnce(-1);
+                }
+            }
+""",
+)
+add_experimental_toggle(
+    "MELONX_SLEEP_WAITS",
+    "experimentalSleepWaits",
+    "Sleep While Waiting",
+    "moon.zzz",
+    "Experimental: when the emulator waits on the GPU or on another thread for more than 0.1 ms, sleep in short steps instead of keeping a CPU core busy. Less heat for the same work. Relaunch the app after changing it.",
+)
+assert_contains("src/Ryujinx.Common/SleepWaits.cs", "DIAGNOSTICS: sleep while waiting=")
