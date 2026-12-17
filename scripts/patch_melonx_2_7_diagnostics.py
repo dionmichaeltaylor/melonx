@@ -15470,3 +15470,21 @@ add_experimental_toggle(
     "Experimental: send rendering work to the GPU in fewer, larger batches (about every 4 ms instead of 1 ms when the game switches render targets). Less per-batch overhead on the render thread. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs", "DIAGNOSTICS: fewer GPU submits=")
+
+# Patch 121: Metal Shader Archive per game. The Own MoltenVK build (patch 0002 in
+# scripts/moltenvk-patches) keeps one archive per MELONX_METAL_ARCHIVE_ID; MeloNX sets it to the
+# running game's title ID. Only read when Metal Shader Archive is on.
+replace_once(
+    "src/MeloNX/MeloNX/Core/RyujinxController.swift",
+    """        setenv("MELONX_METAL_ARCHIVE", (nativeSettingsManager.experimentalMetalArchive(false).value as Bool) ? "1" : "0", 1)
+""",
+    """        setenv("MELONX_METAL_ARCHIVE", (nativeSettingsManager.experimentalMetalArchive(false).value as Bool) ? "1" : "0", 1)
+        setenv("MELONX_METAL_ARCHIVE_ID", game.titleId, 1)
+""",
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    "Experimental, Own MoltenVK test IPA only: saves compiled Metal pipelines to a cache and loads them from it next time, instead of compiling them again. The first run fills the cache; later runs should stutter less. The stock MoltenVK ignores this. Applies after restarting the app.",
+    "Experimental, Own MoltenVK test IPA only: saves compiled Metal pipelines to a per-game cache and loads them from it next time, instead of compiling them again. Pipelines are saved only while the game is not compiling, and the cache turns itself off for the session if the Metal compiler struggles. The first run fills the cache; later runs should stutter less. The stock MoltenVK ignores this. Applies after restarting the app.",
+)
+assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", 'setenv("MELONX_METAL_ARCHIVE_ID", game.titleId, 1)')
