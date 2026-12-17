@@ -31,7 +31,7 @@ device with the same scene, all toggles off then all on, relaunching for startup
 
 | # | Item | Status |
 |---|------|--------|
-| 8 | Metal binary archive: compiled pipelines saved and reloaded in later sessions | Shelved (147): an iOS save failure lost the 103 MB archive and the next launch loaded 4.9 MB; demand compiles still stalled |
+| 8 | Metal binary archive: compiled pipelines saved and reloaded in later sessions | Reworked (149): AoC froze with the 147 archive (it loaded BOTW's shared archive for 18-52 s and blocked compiles). Now one archive per game, loaded in the background, 500 ms lookup limit, additions only while the game is not compiling, off for the session on compiler errors. Earlier (147): an iOS save failure lost the 103 MB archive and demand compiles still stalled |
 | 9 | Optimised build settings: full optimisation, internal logging and tracking compiled out | Partly done (147): -O3; LTO breaks the xcframework packaging |
 | 10 | Leaner path for frequent buffer (uniform) changes | Planned |
 | 11 | Memoryless tile attachments and don't-care stores for transient depth/intermediate images. Logs show 23-37 render passes per frame in BOTW; measure with Fewer GPU Submits (36) first | Research |
