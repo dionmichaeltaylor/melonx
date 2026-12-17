@@ -14526,3 +14526,166 @@ add_experimental_toggle(
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "DIAGNOSTICS: buffer flags per-slot-uniforms=")
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "BindChangedUniformSlots(bufferCache);")
+
+# Patch 116: Sustained Resolution (MELONX_SUSTAINED_RESOLUTION, default off). In build 145 BOTW climbed
+# to 2.0x with Headroom Boost while the iPad was cool, reached thermal state Serious after about 8 minutes
+# and then dropped straight to 1.0x for the rest of the session. With the toggle on (and Adaptive
+# Resolution on), adaptive resolution aims for the highest level the device can hold:
+# - at Fair it stops rising (heat is building), so it doesn't climb into a level it can't sustain;
+# - on reaching Serious it remembers the level that overheated and caps the rest of the session two steps
+#   below it, then steps down one step at a time (every 8 s) instead of jumping to the floor;
+# - at Critical it still goes straight to the floor, as before.
+# - after 5 minutes back at Nominal, the cap rises one step.
+# Frame-rate-driven steps (down when below 30 fps, up after 20 s at 30 fps) work as before, within the cap.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """        private static bool _started;
+        private static float _configuredScale;
+""",
+    """        // Sustained Resolution: cap learned from the level that reached thermal state Serious (session only).
+        private static bool _sustained;
+        private static float _sustainedCap = float.MaxValue;
+        private static int _lastThermalState = ThermalGuard.Unknown;
+        private static long _nominalSince;
+
+        private static bool _started;
+        private static float _configuredScale;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """            _boost = Environment.GetEnvironmentVariable("MELONX_RESOLUTION_BOOST") == "1";
+""",
+    """            _boost = Environment.GetEnvironmentVariable("MELONX_RESOLUTION_BOOST") == "1";
+            _sustained = Environment.GetEnvironmentVariable("MELONX_SUSTAINED_RESOLUTION") == "1";
+            _sustainedCap = float.MaxValue;
+            _lastThermalState = ThermalGuard.Unknown;
+            _nominalSince = 0;
+
+            if (_sustained && Enabled)
+            {
+                ThermalGuard.StartPolling();
+            }
+
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: sustained resolution={_sustained}{(_sustained ? (Enabled ? " (no rises at Fair; at Serious, cap 2 steps below the level that overheated and step down gradually)" : " (has no effect without Adaptive Resolution)") : "")}.");
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """        private static float GetCeiling()
+        {
+            float ceiling = _configuredScale + (BoostAllowed ? BoostRange : 0f);
+
+            if (ThermalGuard.Enabled)
+""",
+    """        private static float GetCeiling()
+        {
+            float ceiling = _configuredScale + (BoostAllowed ? BoostRange : 0f);
+
+            if (_sustained)
+            {
+                int state = ThermalGuard.State;
+
+                if (state >= ThermalGuard.Critical)
+                {
+                    return GetFloor();
+                }
+
+                return Math.Max(GetFloor(), Math.Min(ceiling, _sustainedCap));
+            }
+
+            if (ThermalGuard.Enabled)
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """            double low = _targetFps * LowFraction;
+            double high = _targetFps * HighFraction;
+            float ceiling = GetCeiling();
+            float floor = GetFloor();
+""",
+    """            double low = _targetFps * LowFraction;
+            double high = _targetFps * HighFraction;
+
+            int thermalState = ThermalGuard.State;
+
+            if (_sustained)
+            {
+                if (thermalState >= ThermalGuard.Serious && _lastThermalState < ThermalGuard.Serious)
+                {
+                    float cap = Math.Max(GetFloor(), _appliedScale - 2 * Step);
+
+                    if (cap < _sustainedCap)
+                    {
+                        _sustainedCap = cap;
+                        Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: sustained resolution: {_appliedScale:0.00}x reached thermal state {ThermalGuard.Describe(thermalState)}; capping this session at {cap:0.00}x.");
+                    }
+                }
+
+                _lastThermalState = thermalState;
+
+                // After 5 minutes back at Nominal, relax the cap by one step.
+                if (thermalState == ThermalGuard.Nominal && _sustainedCap != float.MaxValue)
+                {
+                    if (_nominalSince == 0)
+                    {
+                        _nominalSince = now;
+                    }
+                    else if (Seconds(_nominalSince, now) >= 300)
+                    {
+                        _sustainedCap += Step;
+                        _nominalSince = now;
+                        Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: sustained resolution: 5 minutes at Nominal; cap raised to {_sustainedCap:0.00}x.");
+                    }
+                }
+                else
+                {
+                    _nominalSince = 0;
+                }
+            }
+
+            float ceiling = GetCeiling();
+            float floor = GetFloor();
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """            if (_appliedScale > ceiling)
+            {
+                Apply(ceiling, now, $"thermal state {ThermalGuard.Describe(ThermalGuard.State)} lowers the ceiling");
+                return;
+            }
+""",
+    """            if (_appliedScale > ceiling)
+            {
+                if (_sustained && thermalState < ThermalGuard.Critical)
+                {
+                    // Step down gradually towards the sustained cap instead of jumping.
+                    if (Seconds(_lastChange, now) >= MinChangeIntervalSeconds)
+                    {
+                        Apply(Math.Max(ceiling, _appliedScale - Step), now, $"stepping down to the sustained cap {ceiling:0.00}x");
+                    }
+
+                    return;
+                }
+
+                Apply(ceiling, now, $"thermal state {ThermalGuard.Describe(ThermalGuard.State)} lowers the ceiling");
+                return;
+            }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs",
+    """            else if (settled && _high >= HighWindowsToStepUp && _appliedScale < ceiling && now >= _upHeldUntil)
+""",
+    """            else if (settled && _high >= HighWindowsToStepUp && _appliedScale < ceiling && now >= _upHeldUntil && !(_sustained && thermalState >= ThermalGuard.Fair))
+""",
+)
+add_experimental_toggle(
+    "MELONX_SUSTAINED_RESOLUTION",
+    "experimentalSustainedResolution",
+    "Sustained Resolution",
+    "thermometer.medium",
+    "Experimental, needs Adaptive Resolution: aim for the highest resolution the iPad can hold without overheating. Stops raising resolution once the iPad is warm, and if it gets hot, caps the session a little below the level that overheated and steps down gradually instead of dropping to 1x. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs", "DIAGNOSTICS: sustained resolution=")
