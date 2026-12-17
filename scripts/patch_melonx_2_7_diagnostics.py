@@ -15423,3 +15423,50 @@ add_experimental_toggle(
     "Experimental: run the log writer and the shader-cache and PPTC disk writers on the iPad's efficiency cores, so they don't take a fast core from the game. Shader compiling is not moved. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Common/Utilities/GameThreadQos.cs", "DIAGNOSTICS: background threads on efficiency cores=")
+
+# Patch 120: Fewer GPU Submits (MELONX_FEWER_SUBMITS, default off). Build 140-era Metal profiles show BOTW
+# submitting about 20 command buffers per frame (17,600 in 30 s at 29 fps). Most come from the auto-flush rule
+# that submits on every render-target change once 1 ms has passed since the last submit, to get the GPU started
+# early. Each submit has a fixed cost in MoltenVK (encoding setup, a Metal command buffer, a fence and a
+# completion callback) on the render thread. With the toggle on, that rule waits 4 ms instead of 1 ms, so a frame
+# goes out in roughly a quarter as many submits while the GPU still gets work every few milliseconds. Every other
+# flush (queries, syncs the guest waits on, memory pressure, present) is unchanged. Headroom Diagnostics reports
+# submits per second.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs",
+    """        private readonly long _enterThreshold;
+        private readonly long _exitThreshold;
+""",
+    """        private readonly long _enterThreshold;
+        private readonly long _exitThreshold;
+        private readonly long _attachmentFlushTimer;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs",
+    """            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: eager GPU flush={eagerFlush}; fast-flush enter-ms={_enterThreshold * 1000.0 / Stopwatch.Frequency:F2}, exit-ms={_exitThreshold * 1000.0 / Stopwatch.Frequency:F2}.");
+""",
+    """            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: eager GPU flush={eagerFlush}; fast-flush enter-ms={_enterThreshold * 1000.0 / Stopwatch.Frequency:F2}, exit-ms={_exitThreshold * 1000.0 / Stopwatch.Frequency:F2}.");
+
+            bool fewerSubmits = Environment.GetEnvironmentVariable("MELONX_FEWER_SUBMITS") == "1";
+
+            _attachmentFlushTimer = fewerSubmits ? Stopwatch.Frequency / 250 : _framebufferFlushTimer; // 4 ms or 1 ms
+
+            Logger.Notice.PrintMsg(LogClass.Gpu, $"DIAGNOSTICS: fewer GPU submits={fewerSubmits} (submit on render-target change after {_attachmentFlushTimer * 1000.0 / Stopwatch.Frequency:F0} ms).");
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs",
+    """            long flushTimeout = _framebufferFlushTimer;
+""",
+    """            long flushTimeout = _attachmentFlushTimer;
+""",
+)
+add_experimental_toggle(
+    "MELONX_FEWER_SUBMITS",
+    "experimentalFewerSubmits",
+    "Fewer GPU Submits",
+    "square.stack.3d.down.right",
+    "Experimental: send rendering work to the GPU in fewer, larger batches (about every 4 ms instead of 1 ms when the game switches render targets). Less per-batch overhead on the render thread. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Vulkan/AutoFlushCounter.cs", "DIAGNOSTICS: fewer GPU submits=")
