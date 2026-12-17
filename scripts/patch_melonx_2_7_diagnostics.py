@@ -14333,3 +14333,196 @@ add_experimental_toggle(
     "Experimental: when a game binds the same uniform or vertex buffer memory that is already bound, don't rebind every buffer on the next draw. Uniform rebinds are the largest GPU-thread cost in BOTW. Buffer contents still update every draw. Applies to the next game launch.",
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "DIAGNOSTICS: buffer flags skip-unchanged-binds=")
+
+# Patch 115: Per-Slot Uniform Rebinds (MELONX_PER_SLOT_UNIFORMS, default off). Binding one uniform
+# buffer marks the whole graphics uniform set dirty, and the next draw looks up and rebinds every uniform
+# buffer in every shader stage. Build 147 logs show about 120k such full rebinds per second in BOTW even
+# with Skip Unchanged Buffer Binds on, because a draw usually changes one slot and keeps the rest. With the
+# toggle on, the buffer manager remembers which slots changed since the last draw and binds only those;
+# the other slots keep their host bindings and only have their data synchronized, exactly as on a draw
+# where nothing changed. A shader change, a compute dispatch, a buffer-cache change or a channel switch
+# still forces the full rebind, so every case upstream rebinds in full is unchanged.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int VertexBindsSkipped = 12;
+        private const int CounterCount = 13;
+""",
+    """        public const int VertexBindsSkipped = 12;
+        public const int UniformSlotRebinds = 13;
+        public const int UniformSlotsBound = 14;
+        private const int CounterCount = 15;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    "unchanged binds skipped: uniform={PerSecond(UniformBindsSkipped):F0}, vertex={PerSecond(VertexBindsSkipped):F0}.\";",
+    "unchanged binds skipped: uniform={PerSecond(UniformBindsSkipped):F0}, vertex={PerSecond(VertexBindsSkipped):F0}, per-slot uniform rebinds={PerSecond(UniformSlotRebinds):F0} ({PerSecond(UniformSlotsBound):F0} slots bound).\";",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """        private bool _gpStorageBuffersDirty;
+        private bool _gpUniformBuffersDirty;
+""",
+    """        private bool _gpStorageBuffersDirty;
+        private bool _gpUniformBuffersDirty;
+
+        // Per-Slot Uniform Rebinds: slots changed per graphics stage since the last commit, and whether the
+        // shader's uniform bindings changed (which always needs the full rebind).
+        private readonly uint[] _gpUniformDirtySlots = new uint[Constants.ShaderStages];
+        private bool _gpUniformBindingsChanged = true;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            _gpUniformBuffers[stage].SetBounds(index, range);
+            _gpUniformBuffersDirty = true;
+        }
+""",
+    """            _gpUniformBuffers[stage].SetBounds(index, range);
+            _gpUniformBuffersDirty = true;
+            _gpUniformDirtySlots[stage] |= 1u << index;
+        }
+
+        /// <summary>
+        /// Per-Slot Uniform Rebinds (MELONX_PER_SLOT_UNIFORMS, default off): when only some graphics uniform buffer slots
+        /// changed since the last draw, bind only those slots.
+        /// </summary>
+        private static readonly bool PerSlotUniforms = ReadPerSlotUniforms();
+
+        private static bool ReadPerSlotUniforms()
+        {
+            bool enabled = Environment.GetEnvironmentVariable("MELONX_PER_SLOT_UNIFORMS") == "1";
+
+            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: buffer flags per-slot-uniforms={enabled}.");
+
+            return enabled;
+        }
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """                _gpUniformBuffers[i].SetBindings(bindings.ConstantBufferBindings[i]);
+            }
+
+            _gpStorageBuffersDirty = true;
+            _gpUniformBuffersDirty = true;
+""",
+    """                _gpUniformBuffers[i].SetBindings(bindings.ConstantBufferBindings[i]);
+            }
+
+            _gpStorageBuffersDirty = true;
+            _gpUniformBuffersDirty = true;
+            _gpUniformBindingsChanged = true;
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformRebinds, _gpUniformBuffersDirty || _rebind);
+
+            if (_gpUniformBuffersDirty || _rebind)
+            {
+                _gpUniformBuffersDirty = false;
+
+                BindBuffers(bufferCache, _gpUniformBuffers, isStorage: false);
+            }
+            else
+            {
+                UpdateBuffers(_gpUniformBuffers);
+            }
+""",
+    """            bool uniformFullRebind = _rebind || (_gpUniformBuffersDirty && (!PerSlotUniforms || _gpUniformBindingsChanged));
+
+            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformRebinds, uniformFullRebind);
+
+            if (uniformFullRebind)
+            {
+                _gpUniformBuffersDirty = false;
+
+                BindBuffers(bufferCache, _gpUniformBuffers, isStorage: false);
+            }
+            else if (_gpUniformBuffersDirty)
+            {
+                _gpUniformBuffersDirty = false;
+
+                GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformSlotRebinds);
+
+                BindChangedUniformSlots(bufferCache);
+            }
+            else
+            {
+                UpdateBuffers(_gpUniformBuffers);
+            }
+
+            _gpUniformBindingsChanged = false;
+            Array.Clear(_gpUniformDirtySlots);
+""",
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """        /// <summary>
+        /// Bind respective buffer bindings on the host API.
+        /// </summary>
+        /// <param name="ranges">Host buffers to bind, with their offsets and sizes</param>
+""",
+    """        /// <summary>
+        /// Per-Slot Uniform Rebinds: binds only the graphics uniform buffer slots that changed since the last commit.
+        /// Unchanged slots keep their host bindings and only have their data synchronized, as on a clean draw.
+        /// </summary>
+        /// <param name="bufferCache">Buffer cache holding the buffers for the specified ranges</param>
+        private void BindChangedUniformSlots(BufferCache bufferCache)
+        {
+            int rangesCount = 0;
+
+            Span<BufferAssignment> ranges = _ranges;
+
+            for (ShaderStage stage = ShaderStage.Vertex; stage <= ShaderStage.Fragment; stage++)
+            {
+                int stageIndex = (int)stage - 1;
+                ref BuffersPerStage buffers = ref _gpUniformBuffers[stageIndex];
+                uint dirtySlots = _gpUniformDirtySlots[stageIndex];
+                BufferStage bufferStage = BufferStageUtils.FromShaderStage(stage);
+
+                for (int index = 0; index < buffers.Count; index++)
+                {
+                    ref BufferDescriptor bindingInfo = ref buffers.Bindings[index];
+
+                    BufferBounds bounds = buffers.Buffers[bindingInfo.Slot];
+
+                    if (bounds.IsUnmapped)
+                    {
+                        continue;
+                    }
+
+                    if ((dirtySlots & (1u << bindingInfo.Slot)) != 0)
+                    {
+                        GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformSlotsBound);
+                        ranges[rangesCount++] = new BufferAssignment(bindingInfo.Binding, bufferCache.GetBufferRange(bounds.Range, bufferStage));
+                    }
+                    else
+                    {
+                        bufferCache.SynchronizeBufferRange(bounds.Range);
+                    }
+                }
+            }
+
+            if (rangesCount != 0)
+            {
+                SetHostBuffers(ranges, rangesCount, isStorage: false);
+            }
+        }
+
+        /// <summary>
+        /// Bind respective buffer bindings on the host API.
+        /// </summary>
+        /// <param name="ranges">Host buffers to bind, with their offsets and sizes</param>
+""",
+)
+add_experimental_toggle(
+    "MELONX_PER_SLOT_UNIFORMS",
+    "experimentalPerSlotUniforms",
+    "Per-Slot Uniform Rebinds",
+    "square.grid.3x3.middle.filled",
+    "Experimental: when a game changes one uniform buffer between draws, rebind only that buffer instead of every uniform buffer in every shader stage. Shader changes and compute work still rebind everything. Applies to the next game launch.",
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "DIAGNOSTICS: buffer flags per-slot-uniforms=")
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "BindChangedUniformSlots(bufferCache);")
