@@ -15711,3 +15711,51 @@ add_experimental_toggle(
 
 assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "!view.Info.Target.IsMultisample && !_renderPassPresent")
 assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "DIAGNOSTICS: render-pass present=")
+
+
+# Patch 127: Render-Pass Present turns on by itself with MoltenVK 1.4.1 or newer.
+# Build 153 showed that with MoltenVK 1.4.2 the PresentCopy compute shader's writes to the swapchain
+# image do not reliably reach the drawable iOS shows (black, flashing or a frozen frame while the game
+# runs), and that the render-pass blit (patch 126) fixes it. MoltenVK reports its version as the
+# Vulkan driver version (10400 for 1.4.0). On MoltenVK 1.4.1 or newer the render-pass blit is now
+# used automatically; the toggle still forces it on for older versions. The stock MoltenVK 1.4.0 in
+# the main IPA reports 10400, so the main IPA is unchanged.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """            GpuVersion = $"Vulkan v{ParseStandardVulkanVersion(properties.ApiVersion)}, Driver v{ParseDriverVersion(ref properties)}";
+""",
+    """            GpuVersion = $"Vulkan v{ParseStandardVulkanVersion(properties.ApiVersion)}, Driver v{ParseDriverVersion(ref properties)}";
+            DriverVersionRaw = properties.DriverVersion;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs",
+    """        private static string ParseDriverVersion(ref PhysicalDeviceProperties properties)
+""",
+    """        // Raw VkPhysicalDeviceProperties.driverVersion. MoltenVK reports MVK_VERSION here (10402 for 1.4.2).
+        internal uint DriverVersionRaw { get; private set; }
+
+        private static string ParseDriverVersion(ref PhysicalDeviceProperties properties)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: render-pass present={_renderPassPresent}.");
+""",
+    """            // MoltenVK 1.4.1 rewrote descriptor handling, and PresentCopy's storage-image writes to the
+            // drawable no longer reliably reach the screen there. Use the render-pass blit instead.
+            bool renderPassPresentAuto = !_renderPassPresent && gd.IsMoltenVk && gd.DriverVersionRaw >= 10401;
+            _renderPassPresent |= renderPassPresentAuto;
+
+            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: render-pass present={_renderPassPresent}{(renderPassPresentAuto ? $" (automatic: MoltenVK driver version {gd.DriverVersionRaw} is 1.4.1 or newer)" : "")}.");
+"""
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "gd.DriverVersionRaw >= 10401")
+assert_contains("src/Ryujinx.Graphics.Vulkan/VulkanRenderer.cs", "DriverVersionRaw = properties.DriverVersion;")
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """info: "Test switch for the Own MoltenVK IPA (MoltenVK 1.4.2): copies each finished frame to the screen with a draw instead of a compute shader. Turn on only to test a black, flashing or frozen picture. Has no effect with a scaling filter (FSR, Area) or supersampled output. Applies the next time a game starts.")""",
+    """info: "Copies each finished frame to the screen with a draw instead of a compute shader. Always on with MoltenVK 1.4.1 or newer (Own MoltenVK IPA), which otherwise shows a black, flashing or frozen picture; this switch forces it on with older MoltenVK too. Has no effect with a scaling filter (FSR, Area) or supersampled output. Applies the next time a game starts.")"""
+)
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "Always on with MoltenVK 1.4.1 or newer")
