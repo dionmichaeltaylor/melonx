@@ -31,11 +31,11 @@ device with the same scene, all toggles off then all on, relaunching for startup
 
 | # | Item | Status |
 |---|------|--------|
-| 8 | Metal binary archive: compiled pipelines saved and reloaded in later sessions | Reworked (149): AoC froze with the 147 archive (it loaded BOTW's shared archive for 18-52 s and blocked compiles). Now one archive per game, loaded in the background, 500 ms lookup limit, additions only while the game is not compiling, off for the session on compiler errors. Earlier (147): an iOS save failure lost the 103 MB archive and demand compiles still stalled |
+| 8 | Metal binary archive: compiled pipelines saved and reloaded in later sessions | Reworked again (150): lookups use Metal's blocking call on a helper queue, after three AoC launches with the 149 archive ended right after it loaded. Reworked (149): AoC froze with the 147 archive (it loaded BOTW's shared archive for 18-52 s and blocked compiles). Now one archive per game, loaded in the background, 500 ms lookup limit, additions only while the game is not compiling, off for the session on compiler errors. Earlier (147): an iOS save failure lost the 103 MB archive and demand compiles still stalled |
 | 9 | Optimised build settings: full optimisation, internal logging and tracking compiled out | Partly done (147): -O3; LTO breaks the xcframework packaging |
 | 10 | Leaner path for frequent buffer (uniform) changes | Planned |
 | 11 | Memoryless tile attachments and don't-care stores for transient depth/intermediate images. Logs show 23-37 render passes per frame in BOTW; measure with Fewer GPU Submits (36) first | Research |
-| 12 | Newer MoltenVK releases behind the toggle | Planned |
+| 12 | Newer MoltenVK releases | Testing (150): the Own MoltenVK IPA is now MoltenVK 1.4.2 (new descriptor tracking, argument-buffer, texture-cache and primitive-restart fixes). The host-allocation patch is dropped (1.4.2 has it). Live Resource Checks toggle as the fallback if 1.4.2's stricter descriptor tracking misbehaves |
 
 ## 3. Emulator performance
 
@@ -120,8 +120,8 @@ The callee also loads its registers from the context in its prologue and stores 
 
 ## Suggested order
 
-1. Test batch 148 with Headroom Diagnostics: Sustained Resolution (16), Per-Slot Uniform Rebinds (32), Sleep While Waiting (34), Fewer GPU Submits (36).
-2. Render-pass work in our MoltenVK build (11), guided by the submit and render-pass counts.
+1. Compare the Own MoltenVK IPA, 1.4.0 (149) against 1.4.2 (150), toggles off, Headroom Diagnostics on (12). Then the archive on 1.4.2, AoC twice (8).
+2. Render-pass restart counter and fix in our MoltenVK build, written against 1.4.2 (11).
 3. GC pause investigation (13).
 4. TV picture profile and automatic docked mode (19, 20).
 5. Async readback and render-target reuse (14, 15).
