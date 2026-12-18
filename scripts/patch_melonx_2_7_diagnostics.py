@@ -15667,3 +15667,47 @@ replace_once(
 assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", 'value: useArgumentBuffers ? "1" : "0"')
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "argument-buffers=")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalArgumentBuffersOff(false).projectedValue")
+
+
+# Patch 126: Render-Pass Present (MELONX_RENDER_PASS_PRESENT, default off).
+# MeloNX copies each finished frame to the swapchain image with a compute shader (PresentCopy),
+# which writes the swapchain image through a storage-image descriptor. With MoltenVK 1.4.2 BOTW
+# runs at 30 fps while the screen stays black, flashes black or freezes on an old frame, so the
+# frames may not reach the drawable iOS displays. With the toggle on, the plain present (no
+# scaling filter, no supersampling) uses the render-pass blit instead, as multisampled frames
+# already do; MoltenVK then picks the drawable when the render pass starts. Off keeps PresentCopy.
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """        private readonly bool _supersampleOutput = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_SUPERSAMPLE_OUTPUT", false);
+""",
+    """        private readonly bool _supersampleOutput = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_SUPERSAMPLE_OUTPUT", false);
+        private readonly bool _renderPassPresent = BackgroundCompilationScheduler.ExperimentalFlag("MELONX_RENDER_PASS_PRESENT", false);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: supersampled output={_supersampleOutput}.");
+""",
+    """            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: supersampled output={_supersampleOutput}.");
+            Ryujinx.Common.Logging.Logger.Notice.Print(Ryujinx.Common.Logging.LogClass.Gpu, $"DIAGNOSTICS: render-pass present={_renderPassPresent}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/Window.cs",
+    """            else if (!view.Info.Target.IsMultisample)
+            {
+                _gd.HelperShader.PresentCopy(""",
+    """            else if (!view.Info.Target.IsMultisample && !_renderPassPresent)
+            {
+                _gd.HelperShader.PresentCopy("""
+)
+add_experimental_toggle(
+    "MELONX_RENDER_PASS_PRESENT",
+    "experimentalRenderPassPresent",
+    "Render-Pass Present",
+    "rectangle.on.rectangle",
+    "Test switch for the Own MoltenVK IPA (MoltenVK 1.4.2): copies each finished frame to the screen with a draw instead of a compute shader. Turn on only to test a black, flashing or frozen picture. Has no effect with a scaling filter (FSR, Area) or supersampled output. Applies the next time a game starts.",
+)
+
+assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "!view.Info.Target.IsMultisample && !_renderPassPresent")
+assert_contains("src/Ryujinx.Graphics.Vulkan/Window.cs", "DIAGNOSTICS: render-pass present=")
