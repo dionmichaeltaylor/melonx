@@ -15759,3 +15759,212 @@ replace_once(
     """info: "Copies each finished frame to the screen with a draw instead of a compute shader. Always on with MoltenVK 1.4.1 or newer (Own MoltenVK IPA), which otherwise shows a black, flashing or frozen picture; this switch forces it on with older MoltenVK too. Has no effect with a scaling filter (FSR, Area) or supersampled output. Applies the next time a game starts.")"""
 )
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "Always on with MoltenVK 1.4.1 or newer")
+
+
+# Patch 128: Fast Load-Balancing Yield (MELONX_FAST_LOAD_BALANCING_YIELD, default off).
+# BOTW calls SleepThread(-1) (yield with load balancing) about 108,000 times per second (build 153
+# logs, Fast Yield on). Patch 111 only shortcuts plain yields (timeout 0), which BOTW does not use.
+# Each load-balancing yield takes the kernel-wide critical section (one Monitor for all four guest
+# cores), requeues the thread, scans other cores' suggested threads, and on leaving runs a full
+# thread selection over every core. When the yielding thread is the only one scheduled at its
+# priority on its core and no thread at that priority or higher is suggested for this core, none of
+# that can change anything: the thread stays where it is and no thread migrates. With the toggle on,
+# that case returns at once. Both checks read the queue without the lock (the per-core suggested
+# priorities bitmask is one 64-bit read); if a thread becomes ready at that moment, the spinning
+# thread's next yield takes the full path. Diagnostics (on when Fast Yield or this toggle is on): the
+# 5-second yield report adds skipped load-balancing yields and the time spent in the full path, so
+# the cost can be measured with this toggle off and compared with it on.
+replace_once(
+    "src/Ryujinx.HLE/HOS/Kernel/Threading/KPriorityQueue.cs",
+    """        private LinkedList<KThread> ScheduledQueue(int prio, int core)
+""",
+    """        /// <summary>
+        /// Fast load-balancing yield: true when a thread with priority prio or higher (a lower or equal
+        /// number) is suggested for this core. Lock-free read of the per-core priority bitmask.
+        /// </summary>
+        public bool HasSuggestedThreadsAtOrAbove(int prio, int core)
+        {
+            long mask = System.Threading.Volatile.Read(ref _suggestedPrioritiesPerCore[core]);
+            long atOrAbove = prio >= 63 ? -1L : (2L << prio) - 1;
+
+            return (mask & atOrAbove) != 0;
+        }
+
+        private LinkedList<KThread> ScheduledQueue(int prio, int core)
+"""
+)
+replace_once(
+    "src/Ryujinx.HLE/HOS/Kernel/Threading/KernelYieldTuning.cs",
+    """        public static readonly bool Enabled = Environment.GetEnvironmentVariable("MELONX_FAST_YIELD") == "1";
+""",
+    """        public static readonly bool Enabled = Environment.GetEnvironmentVariable("MELONX_FAST_YIELD") == "1";
+        public static readonly bool FastLoadBalancing = Environment.GetEnvironmentVariable("MELONX_FAST_LOAD_BALANCING_YIELD") == "1";
+        public static readonly bool Counting = Enabled || FastLoadBalancing;
+
+        private static long _loadBalancingSkipped;
+        private static long _loadBalancingTicks;
+"""
+)
+replace_once(
+    "src/Ryujinx.HLE/HOS/Kernel/Threading/KernelYieldTuning.cs",
+    """                Logger.Notice.Print(LogClass.KernelScheduler, $"DIAGNOSTICS: kernel flags fast-yield={Enabled}.");
+                _nextReportMs = Environment.TickCount64 + 5000;
+            }
+
+            if (!Enabled)
+            {
+                return;
+            }
+""",
+    """                Logger.Notice.Print(LogClass.KernelScheduler, $"DIAGNOSTICS: kernel flags fast-yield={Enabled}, fast-load-balancing-yield={FastLoadBalancing}.");
+                _nextReportMs = Environment.TickCount64 + 5000;
+            }
+
+            if (!Counting)
+            {
+                return;
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.HLE/HOS/Kernel/Threading/KernelYieldTuning.cs",
+    """                long sleeps = Interlocked.Exchange(ref _sleeps, 0);
+
+                Logger.Notice.Print(LogClass.KernelScheduler,
+                    $"DIAGNOSTICS: guest yields ({seconds:F1} s): yield/s={yields / seconds:F0} (skipped as no-op/s={skipped / seconds:F0}), " +
+                    $"load-balancing-yield/s={loadBalancing / seconds:F0}, yield-to-any/s={toAnyThread / seconds:F0}, timed-sleep/s={sleeps / seconds:F0}.");
+""",
+    """                long sleeps = Interlocked.Exchange(ref _sleeps, 0);
+                long loadBalancingSkipped = Interlocked.Exchange(ref _loadBalancingSkipped, 0);
+                long loadBalancingTicks = Interlocked.Exchange(ref _loadBalancingTicks, 0);
+                double loadBalancingMs = loadBalancingTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+                Logger.Notice.Print(LogClass.KernelScheduler,
+                    $"DIAGNOSTICS: guest yields ({seconds:F1} s): yield/s={yields / seconds:F0} (skipped as no-op/s={skipped / seconds:F0}), " +
+                    $"load-balancing-yield/s={loadBalancing / seconds:F0} (skipped as no-op/s={loadBalancingSkipped / seconds:F0}, full path ms/s={loadBalancingMs / seconds:F1} summed over guest cores), " +
+                    $"yield-to-any/s={toAnyThread / seconds:F0}, timed-sleep/s={sleeps / seconds:F0}.");
+"""
+)
+replace_once(
+    "src/Ryujinx.HLE/HOS/Kernel/Threading/KernelYieldTuning.cs",
+    """        public static bool TrySkipYield(KernelContext context, KThread thread)
+""",
+    """        public static bool TrySkipLoadBalancingYield(KernelContext context, KThread thread)
+        {
+            if (thread.SchedFlags != ThreadSchedState.Running)
+            {
+                return false;
+            }
+
+            int core = thread.ActiveCore;
+            int prio = thread.DynamicPriority;
+
+            if ((uint)core >= (uint)KScheduler.CpuCoresCount || (uint)prio >= KScheduler.PrioritiesCount)
+            {
+                return false;
+            }
+
+            if (!context.PriorityQueue.IsOnlyScheduledThread(prio, core, thread) ||
+                context.PriorityQueue.HasSuggestedThreadsAtOrAbove(prio, core))
+            {
+                return false;
+            }
+
+            Interlocked.Increment(ref _loadBalancingSkipped);
+
+            return true;
+        }
+
+        public static void AddLoadBalancingTicks(long ticks)
+        {
+            Interlocked.Add(ref _loadBalancingTicks, ticks);
+        }
+
+        public static bool TrySkipYield(KernelContext context, KThread thread)
+"""
+)
+replace_once(
+    "src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs",
+    """        public static void YieldWithLoadBalancing(KernelContext context)
+        {
+            KThread currentThread = KernelStatic.GetCurrentThread();
+
+            if (!currentThread.IsSchedulable)
+            {
+                return;
+            }
+
+            context.CriticalSection.Enter();
+
+            if (currentThread.SchedFlags != ThreadSchedState.Running)
+            {
+                context.CriticalSection.Leave();
+                return;
+            }
+""",
+    """        public static void YieldWithLoadBalancing(KernelContext context)
+        {
+            KThread currentThread = KernelStatic.GetCurrentThread();
+
+            if (!currentThread.IsSchedulable)
+            {
+                return;
+            }
+
+            if (KernelYieldTuning.FastLoadBalancing && KernelYieldTuning.TrySkipLoadBalancingYield(context, currentThread))
+            {
+                return;
+            }
+
+            long yieldStart = KernelYieldTuning.Counting ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+
+            context.CriticalSection.Enter();
+
+            if (currentThread.SchedFlags != ThreadSchedState.Running)
+            {
+                context.CriticalSection.Leave();
+
+                if (yieldStart != 0)
+                {
+                    KernelYieldTuning.AddLoadBalancingTicks(System.Diagnostics.Stopwatch.GetTimestamp() - yieldStart);
+                }
+
+                return;
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs",
+    """                context.ThreadReselectionRequested = true;
+            }
+
+            context.CriticalSection.Leave();
+        }
+
+        public static void YieldToAnyThread(KernelContext context)
+""",
+    """                context.ThreadReselectionRequested = true;
+            }
+
+            context.CriticalSection.Leave();
+
+            if (yieldStart != 0)
+            {
+                KernelYieldTuning.AddLoadBalancingTicks(System.Diagnostics.Stopwatch.GetTimestamp() - yieldStart);
+            }
+        }
+
+        public static void YieldToAnyThread(KernelContext context)
+"""
+)
+add_experimental_toggle(
+    "MELONX_FAST_LOAD_BALANCING_YIELD",
+    "experimentalFastLoadBalancingYield",
+    "Fast Load-Balancing Yield",
+    "arrow.triangle.branch",
+    "Experimental: lets a game thread that asks the emulated Switch to run another thread carry on at once when nothing else is waiting on its core, instead of taking the kernel-wide lock and re-picking threads on every core. BOTW does this about 100,000 times a second. Also logs how much time these yields cost. Applies the next time a game starts.",
+)
+
+assert_contains("src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs", "KernelYieldTuning.TrySkipLoadBalancingYield(context, currentThread)")
+assert_contains("src/Ryujinx.HLE/HOS/Kernel/Threading/KPriorityQueue.cs", "HasSuggestedThreadsAtOrAbove")
+assert_contains("src/Ryujinx.HLE/HOS/Kernel/Threading/KernelYieldTuning.cs", "full path ms/s=")
