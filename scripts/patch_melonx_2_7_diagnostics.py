@@ -15968,3 +15968,265 @@ add_experimental_toggle(
 assert_contains("src/Ryujinx.HLE/HOS/Kernel/Threading/KScheduler.cs", "KernelYieldTuning.TrySkipLoadBalancingYield(context, currentThread)")
 assert_contains("src/Ryujinx.HLE/HOS/Kernel/Threading/KPriorityQueue.cs", "HasSuggestedThreadsAtOrAbove")
 assert_contains("src/Ryujinx.HLE/HOS/Kernel/Threading/KernelYieldTuning.cs", "full path ms/s=")
+
+
+# Patch 129: Uniform Binding Cache (MELONX_UNIFORM_BINDING_CACHE, default off). 3.0 GPU-thread work.
+# Build 153's BOTW profile: buffer-commit about 210 ms of every second on the GPU thread, of which
+# uniform buffers about 108 ms, at about 107,000 draws per second. Per-Slot Uniform Rebinds and the
+# Buffer Binding Cache are on, but:
+# - slots that did not change are synchronised with the uncached lookup (a search of the buffer list
+#   per slot per draw), not the binding cache;
+# - slots that changed, and full uniform rebinds, always search the buffer list;
+# - the binding cache only reuses a buffer when the binding's address and size are exactly the same,
+#   while games stream uniform data through a ring, so the address moves every draw but stays inside
+#   the same buffer.
+# With the toggle on, graphics uniform bindings (changed or not) reuse the buffer found last time for
+# that stage and slot while it still fully contains the new range and the buffer list is unchanged
+# (the cache's generation counter is bumped on every buffer add, removal and eviction, and buffers
+# never overlap, so the containing buffer is the one a search would return). The binding cache also
+# accepts a containing buffer. Synchronisation, virtual-buffer copies and LRU touches still run on
+# every bind, as before. With Buffer Path Profile on, the profile line adds cache hits and misses.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int UniformSlotsBound = 14;
+        private const int CounterCount = 15;
+""",
+    """        public const int UniformSlotsBound = 14;
+        public const int UniformCacheHits = 15;
+        public const int UniformCacheMisses = 16;
+        private const int CounterCount = 17;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """per-slot uniform rebinds={PerSecond(UniformSlotRebinds):F0} ({PerSecond(UniformSlotsBound):F0} slots bound).";""",
+    """per-slot uniform rebinds={PerSecond(UniformSlotRebinds):F0} ({PerSecond(UniformSlotsBound):F0} slots bound), uniform binding cache hits={PerSecond(UniformCacheHits):F0}, misses={PerSecond(UniformCacheMisses):F0}.";"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferBindingCache.cs",
+    """    static class BufferBindingCache
+    {""",
+    """    /// <summary>
+    /// Experimental: reuse the containing buffer for graphics uniform bindings whose address moved inside it.
+    /// Controlled by MELONX_UNIFORM_BINDING_CACHE (default off).
+    /// </summary>
+    static class UniformBindingCache
+    {
+        public static readonly bool Enabled = ReadEnabled();
+
+        private static bool ReadEnabled()
+        {
+            bool enabled = Environment.GetEnvironmentVariable("MELONX_UNIFORM_BINDING_CACHE") == "1";
+
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: uniform binding cache={enabled}.");
+
+            return enabled;
+        }
+    }
+
+    static class BufferBindingCache
+    {"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """            if (buffer == null ||
+                entry.Cache != this ||
+                entry.Generation != _bindingGeneration ||
+                entry.Address != address ||
+                entry.Size != size)
+            {
+                buffer = GetOrCreateBuffer(address, size, BufferStage.None);
+""",
+    """            if (buffer == null ||
+                entry.Cache != this ||
+                entry.Generation != _bindingGeneration ||
+                ((entry.Address != address || entry.Size != size) && !(UniformBindingCache.Enabled && buffer.FullyContains(address, size))))
+            {
+                buffer = GetOrCreateBuffer(address, size, BufferStage.None);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """        public void SynchronizeBufferRangeCached(MultiRange range, ref BufferBindingCacheEntry entry)
+""",
+    """        public BufferRange GetBufferRangeCached(MultiRange range, BufferStage stage, ref BufferBindingCacheEntry entry)
+        {
+            if (range.Count != 1)
+            {
+                return GetBufferRange(range, stage);
+            }
+
+            MemoryRange subRange = range.GetSubRange(0);
+            ulong address = subRange.Address;
+            ulong size = subRange.Size;
+
+            if (size == 0 || address == MemoryManager.PteUnmapped)
+            {
+                return GetBufferRange(range, stage);
+            }
+
+            Buffer buffer = entry.Buffer;
+
+            if (buffer == null ||
+                entry.Cache != this ||
+                entry.Generation != _bindingGeneration ||
+                !buffer.FullyContains(address, size))
+            {
+                GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformCacheMisses);
+
+                buffer = GetOrCreateBuffer(address, size, stage);
+
+                if (buffer == null)
+                {
+                    entry = default;
+                    return GetBufferRange(range, stage);
+                }
+
+                entry.Cache = this;
+                entry.Buffer = buffer;
+                entry.Address = address;
+                entry.Size = size;
+                entry.Generation = _bindingGeneration;
+            }
+            else
+            {
+                GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformCacheHits);
+            }
+
+            // Same work as GetBuffer, without the search.
+            buffer.CopyFromDependantVirtualBuffers();
+            buffer.SynchronizeMemory(address, size);
+            Touch(buffer);
+
+            return buffer.GetRange(address, size, false);
+        }
+
+        public void SynchronizeBufferRangeCached(MultiRange range, ref BufferBindingCacheEntry entry)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            int rangesCount = 0;
+
+            Span<BufferAssignment> ranges = _ranges;
+
+            for (ShaderStage stage = ShaderStage.Vertex; stage <= ShaderStage.Fragment; stage++)
+            {
+                ref BuffersPerStage buffers = ref bindings[(int)stage - 1];
+                BufferStage bufferStage = BufferStageUtils.FromShaderStage(stage);
+
+                for (int index = 0; index < buffers.Count; index++)
+                {
+                    ref BufferDescriptor bindingInfo = ref buffers.Bindings[index];
+
+                    BufferBounds bounds = buffers.Buffers[bindingInfo.Slot];
+
+                    if (!bounds.IsUnmapped)
+                    {
+                        bool isWrite = (bounds.Flags & BufferUsageFlags.Write) == BufferUsageFlags.Write;
+                        BufferRange range = isStorage
+                            ? bufferCache.GetBufferRangeAligned(bounds.Range, bufferStage | BufferStageUtils.FromUsage(bounds.Flags), isWrite)
+                            : bufferCache.GetBufferRange(bounds.Range, bufferStage);
+""",
+    """            int rangesCount = 0;
+
+            Span<BufferAssignment> ranges = _ranges;
+
+            BufferBindingCacheEntry[] uniformCache = !isStorage && UniformBindingCache.Enabled && ReferenceEquals(bindings, _gpUniformBuffers)
+                ? _gpUniformSyncCache ??= new BufferBindingCacheEntry[Constants.ShaderStages * bindings[0].Buffers.Length]
+                : null;
+
+            for (ShaderStage stage = ShaderStage.Vertex; stage <= ShaderStage.Fragment; stage++)
+            {
+                ref BuffersPerStage buffers = ref bindings[(int)stage - 1];
+                BufferStage bufferStage = BufferStageUtils.FromShaderStage(stage);
+
+                for (int index = 0; index < buffers.Count; index++)
+                {
+                    ref BufferDescriptor bindingInfo = ref buffers.Bindings[index];
+
+                    BufferBounds bounds = buffers.Buffers[bindingInfo.Slot];
+
+                    if (!bounds.IsUnmapped)
+                    {
+                        bool isWrite = (bounds.Flags & BufferUsageFlags.Write) == BufferUsageFlags.Write;
+                        BufferRange range = isStorage
+                            ? bufferCache.GetBufferRangeAligned(bounds.Range, bufferStage | BufferStageUtils.FromUsage(bounds.Flags), isWrite)
+                            : uniformCache != null
+                                ? bufferCache.GetBufferRangeCached(bounds.Range, bufferStage, ref uniformCache[((int)stage - 1) * buffers.Buffers.Length + bindingInfo.Slot])
+                                : bufferCache.GetBufferRange(bounds.Range, bufferStage);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            int rangesCount = 0;
+
+            Span<BufferAssignment> ranges = _ranges;
+
+            for (ShaderStage stage = ShaderStage.Vertex; stage <= ShaderStage.Fragment; stage++)
+            {
+                int stageIndex = (int)stage - 1;
+                ref BuffersPerStage buffers = ref _gpUniformBuffers[stageIndex];
+""",
+    """            int rangesCount = 0;
+
+            Span<BufferAssignment> ranges = _ranges;
+
+            BufferBindingCacheEntry[] uniformCache = UniformBindingCache.Enabled
+                ? _gpUniformSyncCache ??= new BufferBindingCacheEntry[Constants.ShaderStages * _gpUniformBuffers[0].Buffers.Length]
+                : null;
+
+            for (ShaderStage stage = ShaderStage.Vertex; stage <= ShaderStage.Fragment; stage++)
+            {
+                int stageIndex = (int)stage - 1;
+                ref BuffersPerStage buffers = ref _gpUniformBuffers[stageIndex];
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """                    if ((dirtySlots & (1u << bindingInfo.Slot)) != 0)
+                    {
+                        GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformSlotsBound);
+                        ranges[rangesCount++] = new BufferAssignment(bindingInfo.Binding, bufferCache.GetBufferRange(bounds.Range, bufferStage));
+                    }
+                    else
+                    {
+                        bufferCache.SynchronizeBufferRange(bounds.Range);
+                    }
+""",
+    """                    if (uniformCache != null)
+                    {
+                        ref BufferBindingCacheEntry cacheEntry = ref uniformCache[stageIndex * buffers.Buffers.Length + bindingInfo.Slot];
+
+                        if ((dirtySlots & (1u << bindingInfo.Slot)) != 0)
+                        {
+                            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformSlotsBound);
+                            ranges[rangesCount++] = new BufferAssignment(bindingInfo.Binding, bufferCache.GetBufferRangeCached(bounds.Range, bufferStage, ref cacheEntry));
+                        }
+                        else
+                        {
+                            bufferCache.SynchronizeBufferRangeCached(bounds.Range, ref cacheEntry);
+                        }
+                    }
+                    else if ((dirtySlots & (1u << bindingInfo.Slot)) != 0)
+                    {
+                        GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformSlotsBound);
+                        ranges[rangesCount++] = new BufferAssignment(bindingInfo.Binding, bufferCache.GetBufferRange(bounds.Range, bufferStage));
+                    }
+                    else
+                    {
+                        bufferCache.SynchronizeBufferRange(bounds.Range);
+                    }
+"""
+)
+add_experimental_toggle(
+    "MELONX_UNIFORM_BINDING_CACHE",
+    "experimentalUniformBindingCache",
+    "Uniform Binding Cache",
+    "square.stack.3d.up",
+    "Experimental, 3.0 GPU-thread work: when a game moves its per-draw shader constants within the same buffer, reuses that buffer instead of searching the buffer list on every draw. BOTW spends about half its buffer-binding time here. Works with Per-Slot Uniform Rebinds and Buffer Binding Cache. Applies the next time a game starts.",
+)
+
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs", "public BufferRange GetBufferRangeCached(MultiRange range, BufferStage stage, ref BufferBindingCacheEntry entry)")
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "bufferCache.GetBufferRangeCached(bounds.Range, bufferStage, ref cacheEntry)")
+assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "uniform binding cache hits=")
