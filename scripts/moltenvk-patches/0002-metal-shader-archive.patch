@@ -23,7 +23,7 @@ index 184ff62..39e1a37 100644
  #pragma mark Construction
  
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
-index 33db654..282253f 100644
+index 33db654..5c2990f 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
 @@ -27,6 +27,9 @@
@@ -36,7 +36,7 @@ index 33db654..282253f 100644
  #include <sstream>
  
  #ifndef MVK_USE_CEREAL
-@@ -2977,10 +2980,389 @@ MVKPipelineCache::~MVKPipelineCache() {
+@@ -2977,10 +2980,397 @@ MVKPipelineCache::~MVKPipelineCache() {
  }
  
  
@@ -47,7 +47,8 @@ index 33db654..282253f 100644
 +// - One archive per game: Library/Caches/MeloNX-MetalArchive/<MELONX_METAL_ARCHIVE_ID>.metallib, where
 +//   MeloNX sets the ID to the title ID. The old shared pipelines.metallib is deleted.
 +// - The archive loads on a background queue. Until it is ready, pipelines compile as usual.
-+// - A lookup waits at most 500 ms. A slow lookup counts as a miss and the pipeline compiles as usual.
++// - A lookup runs on a helper queue and the caller waits at most 500 ms. A slow lookup counts as a miss
++//   and the pipeline compiles as usual.
 +//   After 8 slow lookups the archive is turned off for the rest of the session.
 +// - Pipelines compiled normally are queued and added to the archive only after 3 s without new compiles,
 +//   one at a time, so additions never compete with the game's own compiles. Lookups skip the archive
@@ -65,6 +66,7 @@ index 33db654..282253f 100644
 +static id<MTLBinaryArchive> _mvkMeloNXArchive = nil;
 +static NSURL* _mvkMeloNXArchiveURL = nil;
 +static dispatch_queue_t _mvkMeloNXArchiveQueue = nil;
++static dispatch_queue_t _mvkMeloNXArchiveLookupQueue = nil;			// concurrent: archive lookups
 +static dispatch_source_t _mvkMeloNXArchiveStatsTimer = nil;
 +static NSMutableArray* _mvkMeloNXArchivePending = nil;			// only touched on _mvkMeloNXArchiveQueue
 +static std::shared_mutex _mvkMeloNXArchiveLock;					// shared: lookups; exclusive: additions and saves
@@ -175,6 +177,8 @@ index 33db654..282253f 100644
 +		_mvkMeloNXArchivePending = [NSMutableArray new];		// retained
 +		dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
 +		_mvkMeloNXArchiveQueue = dispatch_queue_create("MeloNX.MetalArchive", attr);
++		dispatch_queue_attr_t lookupAttr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0);
++		_mvkMeloNXArchiveLookupQueue = dispatch_queue_create("MeloNX.MetalArchiveLookup", lookupAttr);
 +
 +		id<MTLDevice> device = [mtlDev retain];
 +		dispatch_async(_mvkMeloNXArchiveQueue, ^{
@@ -266,26 +270,28 @@ index 33db654..282253f 100644
 +
 +static id<MTLRenderPipelineState> mvkMeloNXArchiveLookupRender(id<MTLDevice> mtlDev, MTLRenderPipelineDescriptor* desc) {
 +	id<MTLBinaryArchive> archive = mvkMeloNXArchiveIfReady(mtlDev);
-+	if ( !archive ) { return nil; }
++	if ( !archive || !desc ) { return nil; }
 +	std::shared_lock<std::shared_mutex> guard(_mvkMeloNXArchiveLock, std::try_to_lock);
 +	if ( !guard.owns_lock() ) {
 +		_mvkMeloNXArchiveSkipped++;
 +		return nil;
 +	}
 +
++	// The lookup runs on a helper queue with Metal's blocking call, so this thread can stop waiting after
++	// 500 ms. The block owns the descriptor copy until Metal has finished with it.
 +	MVKMeloNXLookup* lookup = new MVKMeloNXLookup();
-+	@autoreleasepool {
-+		MTLRenderPipelineDescriptor* lookupDesc = [desc copy];		// retained
-+		lookupDesc.binaryArchives = @[archive];
-+		@synchronized (mtlDev) {
-+			[mtlDev newRenderPipelineStateWithDescriptor: lookupDesc
-+												 options: MTLPipelineOptionFailOnBinaryArchiveMiss
-+									   completionHandler: ^(id<MTLRenderPipelineState> ps, MTLRenderPipelineReflection*, NSError*) {
-+										   lookup->deliver(ps);
-+									   }];
-+		}
++	MTLRenderPipelineDescriptor* lookupDesc = [desc copy];		// retained; released by the block
++	@autoreleasepool { lookupDesc.binaryArchives = @[archive]; }
++	dispatch_async(_mvkMeloNXArchiveLookupQueue, ^{ @autoreleasepool {
++		NSError* lookupErr = nil;
++		id<MTLRenderPipelineState> ps = [mtlDev newRenderPipelineStateWithDescriptor: lookupDesc
++				options: MTLPipelineOptionFailOnBinaryArchiveMiss
++			 reflection: nil
++				  error: &lookupErr];		// retained
++		lookup->deliver(ps);
++		[ps release];
 +		[lookupDesc release];
-+	}
++	}});
 +	bool timedOut = false;
 +	id<MTLRenderPipelineState> state = lookup->wait(timedOut);
 +	mvkMeloNXArchiveCountLookup(state, timedOut);
@@ -294,26 +300,28 @@ index 33db654..282253f 100644
 +
 +static id<MTLComputePipelineState> mvkMeloNXArchiveLookupCompute(id<MTLDevice> mtlDev, MTLComputePipelineDescriptor* desc) {
 +	id<MTLBinaryArchive> archive = mvkMeloNXArchiveIfReady(mtlDev);
-+	if ( !archive ) { return nil; }
++	if ( !archive || !desc ) { return nil; }
 +	std::shared_lock<std::shared_mutex> guard(_mvkMeloNXArchiveLock, std::try_to_lock);
 +	if ( !guard.owns_lock() ) {
 +		_mvkMeloNXArchiveSkipped++;
 +		return nil;
 +	}
 +
++	// The lookup runs on a helper queue with Metal's blocking call, so this thread can stop waiting after
++	// 500 ms. The block owns the descriptor copy until Metal has finished with it.
 +	MVKMeloNXLookup* lookup = new MVKMeloNXLookup();
-+	@autoreleasepool {
-+		MTLComputePipelineDescriptor* lookupDesc = [desc copy];		// retained
-+		lookupDesc.binaryArchives = @[archive];
-+		@synchronized (mtlDev) {
-+			[mtlDev newComputePipelineStateWithDescriptor: lookupDesc
-+												  options: MTLPipelineOptionFailOnBinaryArchiveMiss
-+										completionHandler: ^(id<MTLComputePipelineState> ps, MTLComputePipelineReflection*, NSError*) {
-+											lookup->deliver(ps);
-+										}];
-+		}
++	MTLComputePipelineDescriptor* lookupDesc = [desc copy];		// retained; released by the block
++	@autoreleasepool { lookupDesc.binaryArchives = @[archive]; }
++	dispatch_async(_mvkMeloNXArchiveLookupQueue, ^{ @autoreleasepool {
++		NSError* lookupErr = nil;
++		id<MTLComputePipelineState> ps = [mtlDev newComputePipelineStateWithDescriptor: lookupDesc
++				options: MTLPipelineOptionFailOnBinaryArchiveMiss
++			 reflection: nil
++				  error: &lookupErr];		// retained
++		lookup->deliver(ps);
++		[ps release];
 +		[lookupDesc release];
-+	}
++	}});
 +	bool timedOut = false;
 +	id<MTLComputePipelineState> state = lookup->wait(timedOut);
 +	mvkMeloNXArchiveCountLookup(state, timedOut);
@@ -426,7 +434,7 @@ index 33db654..282253f 100644
  	unique_lock<mutex> lock(_completionLock);
  
  	compile(lock, ^{
-@@ -3015,6 +3397,17 @@ MVKRenderPipelineCompiler::~MVKRenderPipelineCompiler() {
+@@ -3015,6 +3405,17 @@ MVKRenderPipelineCompiler::~MVKRenderPipelineCompiler() {
  #pragma mark MVKComputePipelineCompiler
  
  id<MTLComputePipelineState> MVKComputePipelineCompiler::newMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc) {
