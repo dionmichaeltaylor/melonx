@@ -15526,3 +15526,57 @@ replace_once(
 assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", 'environment.append(.init(string: "MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES", value: "1"))')
 assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "live-check-all-resources=")
 assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalLiveResourceChecks(false).projectedValue")
+
+# Patch 123: Repair Save Data (MELONX_REPAIR_SAVE_DATA, default off).
+# Each save keeps "extra data" beside its 0/1 folders: the owning program ID and user, which the
+# file system checks when a game mounts its save. If that data is missing or blank (an imported save
+# copied over the save root, or the files deleted), MountSaveData fails with ResultFsPermissionDenied
+# (2002-6400) and the game aborts right after shaders load (BOTW with an imported save, build 150).
+# Desktop Ryujinx repairs blank extra data from the save index on every start
+# (VirtualFileSystem.FixExtraData in MainWindow); MeloNX never calls it. With the toggle on, it runs
+# when a game starts, before the game's save data is ensured. Saves with valid extra data are left alone.
+replace_once(
+    "src/Ryujinx.Library/Library.cs",
+    """        static void Load(Options option)
+        {
+            _libHacHorizonManager = new LibHacHorizonManager();
+            _libHacHorizonManager.InitializeFsServer(_virtualFileSystem);
+            _libHacHorizonManager.InitializeArpServer();
+            _libHacHorizonManager.InitializeBcatServer();
+            _libHacHorizonManager.InitializeSystemClients();
+""",
+    """        static void Load(Options option)
+        {
+            _libHacHorizonManager = new LibHacHorizonManager();
+            _libHacHorizonManager.InitializeFsServer(_virtualFileSystem);
+            _libHacHorizonManager.InitializeArpServer();
+            _libHacHorizonManager.InitializeBcatServer();
+            _libHacHorizonManager.InitializeSystemClients();
+
+            bool repairSaveData = Environment.GetEnvironmentVariable("MELONX_REPAIR_SAVE_DATA") == "1";
+            Logger.Notice.Print(LogClass.Application, $"DIAGNOSTICS: save data repair={(repairSaveData ? "on" : "off")}.");
+
+            if (repairSaveData)
+            {
+                try
+                {
+                    // Logs "Fixed extra data for save data 0x..." for each save it repairs.
+                    LibHac.Result repairResult = VirtualFileSystem.FixExtraData(_libHacHorizonManager.RyujinxClient);
+                    Logger.Notice.Print(LogClass.Application, $"DIAGNOSTICS: save data repair finished: {(repairResult.IsSuccess() ? "ok" : $"failed ({repairResult})")}.");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning?.Print(LogClass.Application, $"DIAGNOSTICS: save data repair failed: {ex.Message}");
+                }
+            }
+"""
+)
+assert_contains("src/Ryujinx.Library/Library.cs", "VirtualFileSystem.FixExtraData(_libHacHorizonManager.RyujinxClient)")
+
+add_experimental_toggle(
+    "MELONX_REPAIR_SAVE_DATA",
+    "experimentalRepairSaveData",
+    "Repair Save Data",
+    "wrench.and.screwdriver",
+    "When a game starts, repairs saves whose ownership record is missing or blank, as desktop Ryujinx does on every start. Fixes games that close right after loading shaders with error 2002-6400 (permission denied), for example after importing a save. Saves that are fine are not changed.",
+)
