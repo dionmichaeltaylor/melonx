@@ -15627,3 +15627,43 @@ add_experimental_toggle(
     "bandage",
     "If a game's shader cache is damaged (for example cut short when the iPad ran out of space, or copied from another install), rebuilds it instead of closing MeloNX while it loads. The first launch after a repair compiles shaders again, so expect longer loading and some stutter.",
 )
+
+
+# Patch 125: Argument Buffers Off (MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0 at app start, default off).
+# With MoltenVK 1.4.2 (Own MoltenVK test IPA) BOTW keeps running at 30 fps while the screen stays
+# black, flashes black, or freezes on an old frame. MeloNX copies each finished frame to the screen
+# with a compute shader, and MoltenVK 1.4.1 rewrote how descriptors (including Metal argument
+# buffers) are encoded. This forces MoltenVK's discrete binding path so the two can be told apart.
+# It is a test switch: discrete bindings cost CPU on the render thread. MoltenVK reads its
+# configuration once per launch, so it takes effect after fully closing and reopening MeloNX.
+replace_once(
+    "src/MeloNX/MeloNX/UI/MeloNXApp.swift",
+    """    if let device = MTLCreateSystemDefaultDevice() {
+        environment.append(contentsOf: [
+            .init(string: "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", value: device.argumentBuffersSupport.rawValue >= MTLArgumentBuffersTier.tier2.rawValue ? "1" : "0")
+""",
+    """    let argumentBuffersOff: Bool = NativeSettingsManager.shared.setting(forKey: "experimentalArgumentBuffersOff", default: false).value
+    if let device = MTLCreateSystemDefaultDevice() {
+        let useArgumentBuffers = device.argumentBuffersSupport.rawValue >= MTLArgumentBuffersTier.tier2.rawValue && !argumentBuffersOff
+        environment.append(contentsOf: [
+            .init(string: "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", value: useArgumentBuffers ? "1" : "0")
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """live-check-all-resources={Environment.GetEnvironmentVariable("MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES") ?? "default"}.");""",
+    """live-check-all-resources={Environment.GetEnvironmentVariable("MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES") ?? "default"}, argument-buffers={Environment.GetEnvironmentVariable("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS") ?? "default"}.");"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Live Resource Checks", icon: "checkmark.shield",""",
+    """                NativeToggleRow("Argument Buffers Off", icon: "square.stack.3d.down.right",
+                                isOn: nativeSettingsManager.experimentalArgumentBuffersOff(false).projectedValue,
+                                info: "Test switch for the Own MoltenVK IPA (MoltenVK 1.4.2): binds textures and buffers one by one instead of through Metal argument buffers. Turn on only to test a black, flashing or frozen picture. Costs CPU. Takes effect after fully closing and reopening MeloNX.")
+
+                NativeToggleRow("Live Resource Checks", icon: "checkmark.shield","""
+)
+
+assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", 'value: useArgumentBuffers ? "1" : "0"')
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "argument-buffers=")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalArgumentBuffersOff(false).projectedValue")
