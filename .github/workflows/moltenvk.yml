@@ -1,10 +1,10 @@
 name: MoltenVK from source
-run-name: MoltenVK ${{ inputs.moltenvk_ref || 'v1.4.0' }} from source (${{ github.ref_name }})
+run-name: MoltenVK ${{ inputs.moltenvk_ref || 'v1.4.2' }} from source (${{ github.ref_name }})
 
 # Builds MoltenVK for iOS from source, with this repository's patches applied, and uploads
 # libMoltenVK.dylib. Manual only: it does not change the IPA build. The bundled library in the
-# pinned MeloNX source is stock MoltenVK 1.4.0, so v1.4.0 with no patches is the baseline to compare.
-# Runs on a push to the moltenvk-build branch (v1.4.0), or manually where the workflow is on the
+# pinned MeloNX source is stock MoltenVK 1.4.0; this branch builds v1.4.2, the last release, for the
+# Own MoltenVK test IPA. Runs on a push to the moltenvk-build branch (v1.4.2), or manually where the workflow is on the
 # default branch.
 
 on:
@@ -16,13 +16,13 @@ on:
       moltenvk_ref:
         description: MoltenVK tag or commit
         required: true
-        default: v1.4.0
+        default: v1.4.2
 
 permissions:
   contents: read
 
 concurrency:
-  group: moltenvk-${{ github.ref }}-${{ inputs.moltenvk_ref || 'v1.4.0' }}
+  group: moltenvk-${{ github.ref }}-${{ inputs.moltenvk_ref || 'v1.4.2' }}
   cancel-in-progress: true
 
 jobs:
@@ -39,13 +39,14 @@ jobs:
         run: |
           set -euo pipefail
           git clone https://github.com/KhronosGroup/MoltenVK.git MoltenVK
-          git -C MoltenVK checkout --quiet "${{ inputs.moltenvk_ref || 'v1.4.0' }}"
+          git -C MoltenVK checkout --quiet "${{ inputs.moltenvk_ref || 'v1.4.2' }}"
           git -C MoltenVK log -1 --format='MoltenVK %H %ad %s' --date=short
 
       - name: Raise deployment targets for Xcode 27
         run: |
           set -euo pipefail
           # MoltenVK 1.4.0 targets iOS/tvOS 13 and macOS 10.15; Xcode 27 builds iOS 15+ and macOS 12+ only.
+          # 1.4.2 already targets iOS 15 and macOS 12, so this step changes nothing there.
           # MeloNX itself targets iOS 15, so this does not narrow which devices can run it.
           find MoltenVK -name project.pbxproj -not -path "*/External/*" -print0 | xargs -0 sed -i '' -E \
             -e 's/(IPHONEOS_DEPLOYMENT_TARGET = )13\.0;/\115.0;/' \
@@ -92,7 +93,7 @@ jobs:
         with:
           path: MoltenVK/External
           # opt3: dependencies built with the optimized settings below; changing them needs a new key.
-          key: moltenvk-external-ios-opt3-${{ inputs.moltenvk_ref || 'v1.4.0' }}-${{ hashFiles('MoltenVK/ExternalRevisions/*') }}
+          key: moltenvk-external-ios-opt3-${{ inputs.moltenvk_ref || 'v1.4.2' }}-${{ hashFiles('MoltenVK/ExternalRevisions/*') }}
 
       - name: Build dependencies
         run: |
@@ -160,6 +161,6 @@ jobs:
       - name: Upload library
         uses: actions/upload-artifact@v4
         with:
-          name: libMoltenVK-ios-${{ inputs.moltenvk_ref || 'v1.4.0' }}
+          name: libMoltenVK-ios-${{ inputs.moltenvk_ref || 'v1.4.2' }}
           path: out/
           if-no-files-found: error

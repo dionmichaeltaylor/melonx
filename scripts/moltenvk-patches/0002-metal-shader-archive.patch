@@ -1,8 +1,8 @@
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
-index 184ff62..39e1a37 100644
+index e385e9b..3e6e4da 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.h
-@@ -607,6 +607,9 @@ public:
+@@ -547,6 +547,9 @@ public:
  	 */
  	id<MTLRenderPipelineState> newMTLRenderPipelineState(MTLRenderPipelineDescriptor* mtlRPLDesc);
  
@@ -12,7 +12,7 @@ index 184ff62..39e1a37 100644
  
  #pragma mark Construction
  
-@@ -644,6 +647,9 @@ public:
+@@ -584,6 +587,9 @@ public:
  	 */
  	id<MTLComputePipelineState> newMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc);
  
@@ -23,11 +23,11 @@ index 184ff62..39e1a37 100644
  #pragma mark Construction
  
 diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
-index 33db654..5c2990f 100644
+index 7eae64c..812cfec 100644
 --- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
 +++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
-@@ -27,6 +27,9 @@
- #endif
+@@ -26,6 +26,9 @@
+ #include "MTLRenderPipelineDescriptor+MoltenVK.h"
  #include "mvk_datatypes.hpp"
  #include <sys/stat.h>
 +#include <atomic>
@@ -36,7 +36,7 @@ index 33db654..5c2990f 100644
  #include <sstream>
  
  #ifndef MVK_USE_CEREAL
-@@ -2977,10 +2980,397 @@ MVKPipelineCache::~MVKPipelineCache() {
+@@ -3089,10 +3092,397 @@ MVKPipelineCache::~MVKPipelineCache() {
  }
  
  
@@ -434,7 +434,7 @@ index 33db654..5c2990f 100644
  	unique_lock<mutex> lock(_completionLock);
  
  	compile(lock, ^{
-@@ -3015,6 +3405,17 @@ MVKRenderPipelineCompiler::~MVKRenderPipelineCompiler() {
+@@ -3127,6 +3517,17 @@ MVKRenderPipelineCompiler::~MVKRenderPipelineCompiler() {
  #pragma mark MVKComputePipelineCompiler
  
  id<MTLComputePipelineState> MVKComputePipelineCompiler::newMTLComputePipelineState(MTLComputePipelineDescriptor* plDesc) {
