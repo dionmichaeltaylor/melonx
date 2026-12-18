@@ -1,11 +1,11 @@
 name: MoltenVK from source
-run-name: MoltenVK ${{ inputs.moltenvk_ref || 'v1.4.2' }} from source (${{ github.ref_name }})
+run-name: MoltenVK ${{ inputs.moltenvk_ref || '5189f8de86ec365860f63bf1da736815cfaea5cd' }} from source (${{ github.ref_name }})
 
 # Builds MoltenVK for iOS from source, with this repository's patches applied, and uploads
 # libMoltenVK.dylib. Manual only: it does not change the IPA build. The bundled library in the
-# pinned MeloNX source is stock MoltenVK 1.4.0; this branch builds v1.4.2, the last release, for the
-# Own MoltenVK test IPA. Runs on a push to the moltenvk-build branch (v1.4.2), or manually where the workflow is on the
-# default branch.
+# pinned MeloNX source is stock MoltenVK 1.4.0. This branch builds MoltenVK main at 5189f8de86ec
+# (1.4.3 in development, 2026-10-13: 1.4.2 plus 65 fixes) for the Own MoltenVK test IPA. Runs on a
+# push to the moltenvk-build branch, or manually where the workflow is on the default branch.
 
 on:
   push:
@@ -16,13 +16,13 @@ on:
       moltenvk_ref:
         description: MoltenVK tag or commit
         required: true
-        default: v1.4.2
+        default: 5189f8de86ec365860f63bf1da736815cfaea5cd
 
 permissions:
   contents: read
 
 concurrency:
-  group: moltenvk-${{ github.ref }}-${{ inputs.moltenvk_ref || 'v1.4.2' }}
+  group: moltenvk-${{ github.ref }}-${{ inputs.moltenvk_ref || '5189f8de86ec365860f63bf1da736815cfaea5cd' }}
   cancel-in-progress: true
 
 jobs:
@@ -39,7 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           git clone https://github.com/KhronosGroup/MoltenVK.git MoltenVK
-          git -C MoltenVK checkout --quiet "${{ inputs.moltenvk_ref || 'v1.4.2' }}"
+          git -C MoltenVK checkout --quiet "${{ inputs.moltenvk_ref || '5189f8de86ec365860f63bf1da736815cfaea5cd' }}"
           git -C MoltenVK log -1 --format='MoltenVK %H %ad %s' --date=short
 
       - name: Raise deployment targets for Xcode 27
@@ -93,7 +93,7 @@ jobs:
         with:
           path: MoltenVK/External
           # opt3: dependencies built with the optimized settings below; changing them needs a new key.
-          key: moltenvk-external-ios-opt3-${{ inputs.moltenvk_ref || 'v1.4.2' }}-${{ hashFiles('MoltenVK/ExternalRevisions/*') }}
+          key: moltenvk-external-ios-opt3-${{ inputs.moltenvk_ref || '5189f8de86ec365860f63bf1da736815cfaea5cd' }}-${{ hashFiles('MoltenVK/ExternalRevisions/*') }}
 
       - name: Build dependencies
         run: |
@@ -161,6 +161,6 @@ jobs:
       - name: Upload library
         uses: actions/upload-artifact@v4
         with:
-          name: libMoltenVK-ios-${{ inputs.moltenvk_ref || 'v1.4.2' }}
+          name: libMoltenVK-ios-${{ inputs.moltenvk_ref || '5189f8de86ec365860f63bf1da736815cfaea5cd' }}
           path: out/
           if-no-files-found: error
