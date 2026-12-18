@@ -343,7 +343,14 @@ jobs:
             exit 0
           fi
           rm -rf build/own-moltenvk build/ipa-own-moltenvk
-          if ! gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n libMoltenVK-ios-v1.4.0 -D build/own-moltenvk; then
+          # The artifact is named after the MoltenVK version it was built from (libMoltenVK-ios-v1.4.2).
+          artifact="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" --jq '[.artifacts[] | select(.name | startswith("libMoltenVK-ios-"))][0].name // empty')"
+          if [ -z "$artifact" ]; then
+            echo "::warning::MoltenVK run $run_id has no libMoltenVK-ios-* artifact; skipping the Own MoltenVK test IPA."
+            exit 0
+          fi
+          echo "MoltenVK artifact: $artifact"
+          if ! gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n "$artifact" -D build/own-moltenvk; then
             echo "::warning::Could not download the MoltenVK build from run $run_id; skipping the Own MoltenVK test IPA."
             exit 0
           fi
