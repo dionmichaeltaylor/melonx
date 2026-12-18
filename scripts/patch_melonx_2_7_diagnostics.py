@@ -15580,3 +15580,50 @@ add_experimental_toggle(
     "wrench.and.screwdriver",
     "When a game starts, repairs saves whose ownership record is missing or blank, as desktop Ryujinx does on every start. Fixes games that close right after loading shaders with error 2002-6400 (permission denied), for example after importing a save. Saves that are fine are not changed.",
 )
+
+# Patch 124: Shader Cache Self-Repair (MELONX_SHADER_CACHE_SELF_REPAIR, default off).
+# The shader cache is Brotli-compressed. A damaged Brotli stream (a cache file cut short when the
+# device ran out of space, or copied between installs) makes BrotliStream throw
+# InvalidOperationException ("Decoder ran into invalid data"). The loader only treats
+# DiskCacheLoadException, InvalidDataException (Deflate) and IOException as a damaged cache, so the
+# exception escaped and closed MeloNX while the cache loaded (BOTW, build 151 Own MoltenVK IPA).
+# With the toggle on, it is handled like the other damaged-cache errors: the shared and host cache
+# files are rebuilt from the shaders loaded so far. With it off, the exception propagates as before.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Shader/DiskCache/ParallelDiskCacheLoader.cs",
+    """            catch (InvalidDataException invalidDataException)
+            {
+                Logger.Warning?.Print(LogClass.Gpu, $"Error decompressing the shader cache file. {invalidDataException.Message}");
+                _needsHostRegen = true;
+            }
+""",
+    """            catch (InvalidDataException invalidDataException)
+            {
+                Logger.Warning?.Print(LogClass.Gpu, $"Error decompressing the shader cache file. {invalidDataException.Message}");
+                _needsHostRegen = true;
+            }
+            catch (InvalidOperationException invalidOperationException) when (Environment.GetEnvironmentVariable("MELONX_SHADER_CACHE_SELF_REPAIR") == "1")
+            {
+                // BrotliStream reports damaged data as InvalidOperationException ("Decoder ran into invalid data").
+                Logger.Warning?.Print(LogClass.Gpu, $"DIAGNOSTICS: shader cache damaged ({invalidOperationException.Message}); rebuilding it from the shaders loaded so far.");
+                _needsHostRegen = true;
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Shader/DiskCache/ParallelDiskCacheLoader.cs",
+    """            Logger.Info?.Print(LogClass.Gpu, $"Loading {programCount} shaders from the cache...");
+""",
+    """            Logger.Info?.Print(LogClass.Gpu, $"Loading {programCount} shaders from the cache...");
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: shader cache self-repair={(Environment.GetEnvironmentVariable("MELONX_SHADER_CACHE_SELF_REPAIR") == "1" ? "on" : "off")}.");
+"""
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/Shader/DiskCache/ParallelDiskCacheLoader.cs", 'when (Environment.GetEnvironmentVariable("MELONX_SHADER_CACHE_SELF_REPAIR") == "1")')
+
+add_experimental_toggle(
+    "MELONX_SHADER_CACHE_SELF_REPAIR",
+    "experimentalShaderCacheSelfRepair",
+    "Shader Cache Self-Repair",
+    "bandage",
+    "If a game's shader cache is damaged (for example cut short when the iPad ran out of space, or copied from another install), rebuilds it instead of closing MeloNX while it loads. The first launch after a repair compiles shaders again, so expect longer loading and some stutter.",
+)
