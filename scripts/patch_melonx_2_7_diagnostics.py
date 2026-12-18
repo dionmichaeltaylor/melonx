@@ -15488,3 +15488,41 @@ replace_once(
     "Experimental, Own MoltenVK test IPA only: saves compiled Metal pipelines to a per-game cache and loads them from it next time, instead of compiling them again. Pipelines are saved only while the game is not compiling, and the cache turns itself off for the session if the Metal compiler struggles. The first run fills the cache; later runs should stutter less. The stock MoltenVK ignores this. Applies after restarting the app.",
 )
 assert_contains("src/MeloNX/MeloNX/Core/RyujinxController.swift", 'setenv("MELONX_METAL_ARCHIVE_ID", game.titleId, 1)')
+
+# Patch 122: Live Resource Checks (MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES=1 at app start, default off).
+# The Own MoltenVK test IPA is built from MoltenVK 1.4.2. Its descriptor tracking (new in 1.4.1)
+# assumes resources bound in descriptor sets stay alive while command buffers that use them run.
+# If a game shows missing textures, corruption or a GPU crash only with the Own MoltenVK IPA, this
+# switches 1.4.2 back to checking every bound resource before use, as MoltenVK's own fallback for
+# apps that free resources early. It costs some CPU on the render thread. MoltenVK reads its
+# configuration once per launch. The stock MoltenVK (1.4.0) in the main IPA ignores the variable.
+replace_once(
+    "src/MeloNX/MeloNX/UI/MeloNXApp.swift",
+    """    let largeGcNursery: Bool = NativeSettingsManager.shared.setting(forKey: "experimentalLargeGcNursery", default: false).value
+""",
+    """    let liveResourceChecks: Bool = NativeSettingsManager.shared.setting(forKey: "experimentalLiveResourceChecks", default: false).value
+    if liveResourceChecks {
+        environment.append(.init(string: "MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES", value: "1"))
+    }
+
+    let largeGcNursery: Bool = NativeSettingsManager.shared.setting(forKey: "experimentalLargeGcNursery", default: false).value
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs",
+    """use-mtlheap={Environment.GetEnvironmentVariable("MVK_CONFIG_USE_MTLHEAP") ?? "default"}.");""",
+    """use-mtlheap={Environment.GetEnvironmentVariable("MVK_CONFIG_USE_MTLHEAP") ?? "default"}, live-check-all-resources={Environment.GetEnvironmentVariable("MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES") ?? "default"}.");"""
+)
+replace_once(
+    "src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift",
+    """                NativeToggleRow("Metal Heap Allocation", icon: "memorychip",""",
+    """                NativeToggleRow("Live Resource Checks", icon: "checkmark.shield",
+                                isOn: nativeSettingsManager.experimentalLiveResourceChecks(false).projectedValue,
+                                info: "Experimental, Own MoltenVK test IPA only (MoltenVK 1.4.2): checks every bound texture and buffer before the GPU uses it, as older MoltenVK did. Turn on only if a game shows missing textures, corruption or a crash with the Own MoltenVK IPA but not the main one. Costs some CPU. Takes effect after fully closing and reopening MeloNX. The main IPA ignores it.")
+
+                NativeToggleRow("Metal Heap Allocation", icon: "memorychip","""
+)
+
+assert_contains("src/MeloNX/MeloNX/UI/MeloNXApp.swift", 'environment.append(.init(string: "MVK_CONFIG_LIVE_CHECK_ALL_RESOURCES", value: "1"))')
+assert_contains("src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs", "live-check-all-resources=")
+assert_contains("src/MeloNX/MeloNX/UI/Main/Settings/SettingsView.swift", "experimentalLiveResourceChecks(false).projectedValue")
