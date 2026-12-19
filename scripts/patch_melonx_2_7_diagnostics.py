@@ -16464,3 +16464,152 @@ replace_once(
 )
 assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "Vertex path (ms per second): bind-lookups=")
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "GpuThreadProfiler.StepBuffer(GpuThreadProfiler.VertexSync, vertexStep);")
+
+
+# Patch 131: Virtual Buffer Sync Fast Path (MELONX_VIRTUAL_BUFFER_SYNC_FAST, default off). 3.0 GPU-thread work.
+# When a guest buffer range maps to several pieces of physical memory, MoltenVK has no sparse buffers, so
+# the range gets its own "virtual" host buffer, and every physical buffer it covers keeps a list of these.
+# On every draw, each bound buffer with such a list sorts the list (allocating), and for every virtual
+# buffer in it searches and clears its modified-range list over the whole physical buffer, even when no
+# virtual buffer has been written since the last check. Writes into virtual buffers all go through
+# MultiRangeBuffer.AddModifiedRegion (on the GPU thread), so this counts them globally; a physical buffer
+# that has already pulled in every change and sees the same count again has nothing to copy and skips the
+# whole check. A new dependency resets the buffer's count, so it always checks once after one is added.
+# Vertex Path Profile (with Buffer Path Profile) shows how many checks ran and how many were skipped.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferBindingCache.cs",
+    """    /// <summary>
+    /// Experimental: reuse the buffer found for an unchanged binding instead of searching the
+    /// buffer list again on every draw. Controlled by MELONX_BUFFER_BINDING_CACHE (default off).
+    /// </summary>
+    /// <summary>
+    /// Experimental: reuse the containing buffer""",
+    """    /// <summary>
+    /// Experimental: skip virtual-buffer copy checks when no virtual buffer was written since the last one.
+    /// Controlled by MELONX_VIRTUAL_BUFFER_SYNC_FAST (default off).
+    /// </summary>
+    static class VirtualBufferSyncFastPath
+    {
+        public static readonly bool Enabled = ReadEnabled();
+
+        private static bool ReadEnabled()
+        {
+            bool enabled = Environment.GetEnvironmentVariable("MELONX_VIRTUAL_BUFFER_SYNC_FAST") == "1";
+
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: virtual buffer sync fast path={enabled}.");
+
+            return enabled;
+        }
+    }
+
+    /// <summary>
+    /// Experimental: reuse the containing buffer"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferBindingCache.cs",
+    """    static class BufferBindingCache
+    {""",
+    """    /// <summary>
+    /// Experimental: reuse the buffer found for an unchanged binding instead of searching the
+    /// buffer list again on every draw. Controlled by MELONX_BUFFER_BINDING_CACHE (default off).
+    /// </summary>
+    static class BufferBindingCache
+    {"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: parallel texture deswizzle={Ryujinx.Graphics.Texture.LayoutConverter.ParallelDeswizzle}.");
+""",
+    """            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: parallel texture deswizzle={Ryujinx.Graphics.Texture.LayoutConverter.ParallelDeswizzle}.");
+            _ = Memory.VirtualBufferSyncFastPath.Enabled;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/MultiRangeBuffer.cs",
+    """        public void AddModifiedRegion(MultiRange range, int modifiedSequenceNumber)
+        {
+            _modifiedRanges ??= new(_context, null, null);
+""",
+    """        public void AddModifiedRegion(MultiRange range, int modifiedSequenceNumber)
+        {
+            System.Threading.Interlocked.Increment(ref GlobalModificationCount);
+
+            _modifiedRanges ??= new(_context, null, null);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/MultiRangeBuffer.cs",
+    """        public int ModificationSequenceNumber { get; private set; }
+""",
+    """        public int ModificationSequenceNumber { get; private set; }
+
+        /// <summary>
+        /// Number of writes recorded into any virtual buffer (Virtual Buffer Sync Fast Path).
+        /// </summary>
+        public static long GlobalModificationCount;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs",
+    """        private HashSet<MultiRangeBuffer> _virtualDependencies;
+""",
+    """        private HashSet<MultiRangeBuffer> _virtualDependencies;
+        private long _virtualConsumedModificationCount = -1;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs",
+    """                (_virtualDependencies ??= []).Add(virtualBuffer);
+""",
+    """                (_virtualDependencies ??= []).Add(virtualBuffer);
+                _virtualConsumedModificationCount = -1;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs",
+    """            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.VirtualCopyChecks);
+            GpuThreadProfiler.AddBuffer(GpuThreadProfiler.VirtualDependentsVisited, _virtualDependencies.Count);
+
+            foreach (MultiRangeBuffer virtualBuffer in _virtualDependencies.OrderBy(x => x.ModificationSequenceNumber))
+""",
+    """            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.VirtualCopyChecks);
+
+            long modifications = 0;
+            bool fastPath = VirtualBufferSyncFastPath.Enabled;
+
+            if (fastPath)
+            {
+                modifications = Volatile.Read(ref MultiRangeBuffer.GlobalModificationCount);
+
+                if (modifications == _virtualConsumedModificationCount)
+                {
+                    GpuThreadProfiler.CountBuffer(GpuThreadProfiler.VirtualCopySkipped);
+                    return;
+                }
+            }
+
+            GpuThreadProfiler.AddBuffer(GpuThreadProfiler.VirtualDependentsVisited, _virtualDependencies.Count);
+
+            VirtualBufferCopyAll();
+
+            if (fastPath)
+            {
+                _virtualConsumedModificationCount = modifications;
+            }
+        }
+
+        private void VirtualBufferCopyAll()
+        {
+            foreach (MultiRangeBuffer virtualBuffer in _virtualDependencies.OrderBy(x => x.ModificationSequenceNumber))
+"""
+)
+add_experimental_toggle(
+    "MELONX_VIRTUAL_BUFFER_SYNC_FAST",
+    "experimentalVirtualBufferSyncFast",
+    "Virtual Buffer Sync Fast Path",
+    "square.on.square.dashed",
+    "Experimental, 3.0 GPU-thread work: buffers that the game maps in pieces normally get re-checked for changes on every draw. This skips the check when nothing was written to them since the last one. Turn on Buffer Path Profile to see how many checks it skips. Applies the next time a game starts.",
+)
+
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs", "if (modifications == _virtualConsumedModificationCount)")
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/MultiRangeBuffer.cs", "System.Threading.Interlocked.Increment(ref GlobalModificationCount);")
