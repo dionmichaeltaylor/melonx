@@ -16230,3 +16230,237 @@ add_experimental_toggle(
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs", "public BufferRange GetBufferRangeCached(MultiRange range, BufferStage stage, ref BufferBindingCacheEntry entry)")
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "bufferCache.GetBufferRangeCached(bounds.Range, bufferStage, ref cacheEntry)")
 assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "uniform binding cache hits=")
+
+
+# Patch 130: Vertex Path Profile (part of Buffer Path Profile, MELONX_BUFFER_PATH_PROFILE). 3.0 GPU-thread work.
+# Build 154's BOTW profile: mid-session, the vertex-buffer step costs up to about 190 ms of every second
+# on the GPU thread, eight times its cost at the start of the session, with the same number of vertex
+# rebinds per draw. The step covers finding buffers for changed bindings, handing them to the renderer,
+# and, on every draw, syncing each bound vertex buffer with guest memory. Before changing it, this splits
+# the step and counts what it does: buffers bound and synced, the size of the ranges checked, bytes
+# uploaded from guest memory (all buffers, and inside the vertex step), and virtual-buffer copy checks
+# (each one sorts and searches every virtual buffer that maps the physical buffer). Only active with
+# Buffer Path Profile on; nothing changes with it off.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int SlowHostBind = 24;
+        private const int CategoryCount = 25;
+""",
+    """        public const int SlowHostBind = 24;
+        public const int VertexBind = 25;
+        public const int VertexBackend = 26;
+        public const int VertexSync = 27;
+        private const int CategoryCount = 28;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int UniformCacheMisses = 16;
+        private const int CounterCount = 17;
+""",
+    """        public const int UniformCacheMisses = 16;
+        public const int VertexBuffersBound = 17;
+        public const int VertexBuffersSynced = 18;
+        public const int VertexRangeKiB = 19;
+        public const int VertexUploadBytes = 20;
+        public const int UploadBytes = 21;
+        public const int Uploads = 22;
+        public const int VirtualCopyChecks = 23;
+        public const int VirtualDependentsVisited = 24;
+        public const int VirtualCopySkipped = 25;
+        private const int CounterCount = 26;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public static void CountBuffer(int counter, bool condition = true)
+        {""",
+    """        public static void AddBuffer(int counter, long amount)
+        {
+            if (BufferDetailEnabled)
+            {
+                _counters[counter] += amount;
+            }
+        }
+
+        /// <summary>
+        /// Bytes uploaded from guest memory into host buffers since the last report (Buffer Path Profile only).
+        /// </summary>
+        public static long UploadedBytes => _counters[UploadBytes];
+
+        public static void CountUpload(ulong bytes)
+        {
+            if (BufferDetailEnabled)
+            {
+                _counters[UploadBytes] += (long)bytes;
+                _counters[Uploads]++;
+            }
+        }
+
+        public static void CountBuffer(int counter, bool condition = true)
+        {"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """uniform binding cache hits={PerSecond(UniformCacheHits):F0}, misses={PerSecond(UniformCacheMisses):F0}.";
+""",
+    """uniform binding cache hits={PerSecond(UniformCacheHits):F0}, misses={PerSecond(UniformCacheMisses):F0}.";
+                report += $" Vertex path (ms per second): bind-lookups={Ms(VertexBind):F1}, backend={Ms(VertexBackend):F1}, unchanged-draw syncs={Ms(VertexSync):F1}; per second: buffers bound={PerSecond(VertexBuffersBound):F0}, buffers synced={PerSecond(VertexBuffersSynced):F0}, range MiB checked={PerSecond(VertexRangeKiB) / 1024:F0}, vertex upload MiB={PerSecond(VertexUploadBytes) / 1048576:F1}; all buffers: uploads={PerSecond(Uploads):F0} ({PerSecond(UploadBytes) / 1048576:F1} MiB), virtual-buffer copy checks={PerSecond(VirtualCopyChecks):F0} (virtual buffers visited={PerSecond(VirtualDependentsVisited):F0}, skipped={PerSecond(VirtualCopySkipped):F0}).";
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """            uint vbEnableMask = _vertexBuffersEnableMask;
+
+            if (_vertexBuffersDirty || _rebind)
+            {
+                _vertexBuffersDirty = false;
+
+                Span<VertexBufferDescriptor> vertexBuffers = stackalloc VertexBufferDescriptor[Constants.TotalVertexBuffers];
+
+                for (int index = 0; (vbEnableMask >> index) != 0; index++)
+                {
+                    VertexBuffer vb = _vertexBuffers[index];
+
+                    if (vb.Range.IsUnmapped)
+                    {
+                        continue;
+                    }
+
+                    BufferRange buffer = bufferCache.GetBufferRange(vb.Range, BufferStage.VertexBuffer);
+
+                    vertexBuffers[index] = new VertexBufferDescriptor(buffer, vb.Stride, vb.Divisor);
+                }
+
+                _context.Renderer.Pipeline.SetVertexBuffers(vertexBuffers);
+            }
+            else
+            {
+                for (int index = 0; (vbEnableMask >> index) != 0; index++)
+                {
+                    VertexBuffer vb = _vertexBuffers[index];
+
+                    if (vb.Range.IsUnmapped)
+                    {
+                        continue;
+                    }
+
+                    if (BufferBindingCache.Enabled)
+""",
+    """            uint vbEnableMask = _vertexBuffersEnableMask;
+            bool vertexProfile = GpuThreadProfiler.BufferDetailEnabled;
+            long vertexStep = bufferStep;
+            long vertexUploadStart = GpuThreadProfiler.UploadedBytes;
+
+            if (_vertexBuffersDirty || _rebind)
+            {
+                _vertexBuffersDirty = false;
+
+                Span<VertexBufferDescriptor> vertexBuffers = stackalloc VertexBufferDescriptor[Constants.TotalVertexBuffers];
+
+                for (int index = 0; (vbEnableMask >> index) != 0; index++)
+                {
+                    VertexBuffer vb = _vertexBuffers[index];
+
+                    if (vb.Range.IsUnmapped)
+                    {
+                        continue;
+                    }
+
+                    if (vertexProfile)
+                    {
+                        GpuThreadProfiler.CountBuffer(GpuThreadProfiler.VertexBuffersBound);
+                        GpuThreadProfiler.AddBuffer(GpuThreadProfiler.VertexRangeKiB, (long)(vb.Range.GetSize() >> 10));
+                    }
+
+                    BufferRange buffer = bufferCache.GetBufferRange(vb.Range, BufferStage.VertexBuffer);
+
+                    vertexBuffers[index] = new VertexBufferDescriptor(buffer, vb.Stride, vb.Divisor);
+                }
+
+                vertexStep = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.VertexBind, vertexStep);
+
+                _context.Renderer.Pipeline.SetVertexBuffers(vertexBuffers);
+
+                vertexStep = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.VertexBackend, vertexStep);
+            }
+            else
+            {
+                for (int index = 0; (vbEnableMask >> index) != 0; index++)
+                {
+                    VertexBuffer vb = _vertexBuffers[index];
+
+                    if (vb.Range.IsUnmapped)
+                    {
+                        continue;
+                    }
+
+                    if (vertexProfile)
+                    {
+                        GpuThreadProfiler.CountBuffer(GpuThreadProfiler.VertexBuffersSynced);
+                        GpuThreadProfiler.AddBuffer(GpuThreadProfiler.VertexRangeKiB, (long)(vb.Range.GetSize() >> 10));
+                    }
+
+                    if (BufferBindingCache.Enabled)
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """                        bufferCache.SynchronizeBufferRange(vb.Range);
+                    }
+                }
+            }
+
+            bufferStep = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferVertex, bufferStep);
+""",
+    """                        bufferCache.SynchronizeBufferRange(vb.Range);
+                    }
+                }
+
+                GpuThreadProfiler.StepBuffer(GpuThreadProfiler.VertexSync, vertexStep);
+            }
+
+            if (vertexProfile)
+            {
+                GpuThreadProfiler.AddBuffer(GpuThreadProfiler.VertexUploadBytes, GpuThreadProfiler.UploadedBytes - vertexUploadStart);
+            }
+
+            bufferStep = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.BufferVertex, bufferStep);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs",
+    """                        BackingState.RecordSet();
+                        _context.Renderer.SetBufferData(Handle, 0, _physicalMemory.GetSpan(Address, (int)Size));
+""",
+    """                        BackingState.RecordSet();
+                        GpuThreadProfiler.CountUpload(Size);
+                        _context.Renderer.SetBufferData(Handle, 0, _physicalMemory.GetSpan(Address, (int)Size));
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs",
+    """            int offset = (int)(mAddress - Address);
+
+            _context.Renderer.SetBufferData(Handle, offset, _physicalMemory.GetSpan(mAddress, (int)mSize));
+""",
+    """            int offset = (int)(mAddress - Address);
+
+            GpuThreadProfiler.CountUpload(mSize);
+            _context.Renderer.SetBufferData(Handle, offset, _physicalMemory.GetSpan(mAddress, (int)mSize));
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs",
+    """        private void CopyFromDependantVirtualBuffersImpl()
+        {
+""",
+    """        private void CopyFromDependantVirtualBuffersImpl()
+        {
+            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.VirtualCopyChecks);
+            GpuThreadProfiler.AddBuffer(GpuThreadProfiler.VirtualDependentsVisited, _virtualDependencies.Count);
+
+"""
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "Vertex path (ms per second): bind-lookups=")
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "GpuThreadProfiler.StepBuffer(GpuThreadProfiler.VertexSync, vertexStep);")
