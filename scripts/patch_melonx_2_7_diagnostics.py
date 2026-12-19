@@ -16706,3 +16706,238 @@ add_experimental_toggle(
 )
 
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "ref _vertexSyncCache[index], vertex: true)")
+
+
+# Patch 133: Buffer Lookup Profile (part of Buffer Path Profile, MELONX_BUFFER_PATH_PROFILE). 3.0 GPU-thread work.
+# Build 155's Vertex Path Profile in BOTW: almost all of the vertex-buffer time is in finding buffers for
+# changed bindings (up to about 150 ms of every second), not in syncs, uploads or the renderer, and there
+# are no virtual buffers. Lookups miss at a steady rate all session, but each miss costs about 0.6 us at
+# the start and end of a session and 3 to 4.6 us in the middle. This splits buffer lookup time for all
+# bindings into the search (including any buffer creation), buffer creation, the buffer cache capacity
+# walk (which runs on every buffer added and walks the LRU list until the cache is under its limit,
+# skipping buffers that cannot be evicted), and the memory sync, and counts buffers created, merged and
+# evicted, nodes walked, and the cache size against its limit. Only active with Buffer Path Profile on.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int VertexSync = 27;
+        private const int CategoryCount = 28;
+""",
+    """        public const int VertexSync = 27;
+        public const int LookupSearch = 28;
+        public const int LookupCreate = 29;
+        public const int LookupSync = 30;
+        public const int CapacityWalk = 31;
+        private const int CategoryCount = 32;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int VertexCacheMisses = 27;
+        private const int CounterCount = 28;
+""",
+    """        public const int VertexCacheMisses = 27;
+        public const int BuffersCreated = 28;
+        public const int BuffersMerged = 29;
+        public const int BuffersEvicted = 30;
+        public const int CapacityNodesVisited = 31;
+        public const int BindCreates = 32;
+        private const int CounterCount = 33;
+
+        /// <summary>
+        /// Buffer cache size, limit and buffer count at the last change (Buffer Path Profile only).
+        /// </summary>
+        public static ulong BufferCacheBytes;
+        public static ulong BufferCacheLimit;
+        public static int BufferCacheCount;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """virtual-buffer copy checks={PerSecond(VirtualCopyChecks):F0} (virtual buffers visited={PerSecond(VirtualDependentsVisited):F0}, skipped={PerSecond(VirtualCopySkipped):F0}).";
+""",
+    """virtual-buffer copy checks={PerSecond(VirtualCopyChecks):F0} (virtual buffers visited={PerSecond(VirtualDependentsVisited):F0}, skipped={PerSecond(VirtualCopySkipped):F0}).";
+                report += $" Buffer lookups, all bindings (ms per second): search={Ms(LookupSearch):F1} (creating buffers={Ms(LookupCreate):F1}), capacity walk={Ms(CapacityWalk):F1}, memory sync={Ms(LookupSync):F1}; per second: buffers created={PerSecond(BuffersCreated):F0} (at bind={PerSecond(BindCreates):F0}), merges={PerSecond(BuffersMerged):F0}, evicted={PerSecond(BuffersEvicted):F0}, capacity-walk nodes={PerSecond(CapacityNodesVisited):F0}; buffer cache {BufferCacheBytes / 1048576} of {BufferCacheLimit / 1048576} MiB in {BufferCacheCount} buffers.";
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """        private void AddBuffer(Buffer buffer)
+        {
+            _bindingGeneration++;
+""",
+    """        private void AddBuffer(Buffer buffer)
+        {
+            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.BuffersCreated);
+            _bindingGeneration++;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """        private void RemoveBuffers(Buffer[] buffers)
+        {
+            _bindingGeneration++;
+""",
+    """        private void RemoveBuffers(Buffer[] buffers)
+        {
+            GpuThreadProfiler.CountBuffer(GpuThreadProfiler.BuffersMerged);
+            _bindingGeneration++;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """            LinkedListNode<Buffer> node = _lruBuffers.First;
+            bool buffersEvicted = false;
+
+            while (_cachedBufferBytes > target && node != null)
+            {
+                LinkedListNode<Buffer> next = node.Next;
+                Buffer buffer = node.Value;
+
+                if (buffer != protectedBuffer && buffer.CanEvict())
+                {
+                    _bindingGeneration++;
+                    _buffers.Remove(buffer);
+                    RemoveBufferTracking(buffer);
+                    buffer.Dispose();
+                    buffersEvicted = true;
+                }
+
+                node = next;
+            }
+""",
+    """            LinkedListNode<Buffer> node = _lruBuffers.First;
+            bool buffersEvicted = false;
+            long walkStart = GpuThreadProfiler.BeginBuffer();
+            long nodesVisited = 0;
+
+            while (_cachedBufferBytes > target && node != null)
+            {
+                LinkedListNode<Buffer> next = node.Next;
+                Buffer buffer = node.Value;
+                nodesVisited++;
+
+                if (buffer != protectedBuffer && buffer.CanEvict())
+                {
+                    GpuThreadProfiler.CountBuffer(GpuThreadProfiler.BuffersEvicted);
+                    _bindingGeneration++;
+                    _buffers.Remove(buffer);
+                    RemoveBufferTracking(buffer);
+                    buffer.Dispose();
+                    buffersEvicted = true;
+                }
+
+                node = next;
+            }
+
+            if (walkStart != 0)
+            {
+                GpuThreadProfiler.StepBuffer(GpuThreadProfiler.CapacityWalk, walkStart);
+                GpuThreadProfiler.AddBuffer(GpuThreadProfiler.CapacityNodesVisited, nodesVisited);
+                GpuThreadProfiler.BufferCacheBytes = _cachedBufferBytes;
+                GpuThreadProfiler.BufferCacheLimit = target;
+                GpuThreadProfiler.BufferCacheCount = _lruBuffers.Count;
+            }
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """            if (buffer == null || (size != 0 && !buffer.FullyContains(address, size)))
+            {
+                CreateBuffer(address, size, stage);
+""",
+    """            if (buffer == null || (size != 0 && !buffer.FullyContains(address, size)))
+            {
+                long createStart = GpuThreadProfiler.BeginBuffer();
+                GpuThreadProfiler.CountBuffer(GpuThreadProfiler.BindCreates);
+
+                CreateBuffer(address, size, stage);
+
+                GpuThreadProfiler.StepBuffer(GpuThreadProfiler.LookupCreate, createStart);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """        private Buffer GetBuffer(ulong address, ulong size, BufferStage stage, bool write = false)
+        {
+            Buffer buffer = GetOrCreateBuffer(address, size, stage);
+
+            if (size != 0)
+            {
+                buffer.CopyFromDependantVirtualBuffers();
+                buffer.SynchronizeMemory(address, size);
+
+                if (write)
+                {
+                    buffer.SignalModified(address, size, stage);
+                }
+            }
+            Touch(buffer);
+""",
+    """        private Buffer GetBuffer(ulong address, ulong size, BufferStage stage, bool write = false)
+        {
+            long lookupStart = GpuThreadProfiler.BeginBuffer();
+
+            Buffer buffer = GetOrCreateBuffer(address, size, stage);
+
+            lookupStart = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.LookupSearch, lookupStart);
+
+            if (size != 0)
+            {
+                buffer.CopyFromDependantVirtualBuffers();
+                buffer.SynchronizeMemory(address, size);
+
+                if (write)
+                {
+                    buffer.SignalModified(address, size, stage);
+                }
+            }
+            Touch(buffer);
+
+            GpuThreadProfiler.StepBuffer(GpuThreadProfiler.LookupSync, lookupStart);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """            Buffer buffer = entry.Buffer;
+
+            if (buffer == null ||
+                entry.Cache != this ||
+                entry.Generation != _bindingGeneration ||
+                !buffer.FullyContains(address, size))
+            {
+                GpuThreadProfiler.CountBuffer(vertex ? GpuThreadProfiler.VertexCacheMisses : GpuThreadProfiler.UniformCacheMisses);
+
+                buffer = GetOrCreateBuffer(address, size, stage);
+""",
+    """            Buffer buffer = entry.Buffer;
+            long lookupStart = GpuThreadProfiler.BeginBuffer();
+
+            if (buffer == null ||
+                entry.Cache != this ||
+                entry.Generation != _bindingGeneration ||
+                !buffer.FullyContains(address, size))
+            {
+                GpuThreadProfiler.CountBuffer(vertex ? GpuThreadProfiler.VertexCacheMisses : GpuThreadProfiler.UniformCacheMisses);
+
+                buffer = GetOrCreateBuffer(address, size, stage);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """            // Same work as GetBuffer, without the search.
+            buffer.CopyFromDependantVirtualBuffers();
+            buffer.SynchronizeMemory(address, size);
+            Touch(buffer);
+""",
+    """            lookupStart = GpuThreadProfiler.StepBuffer(GpuThreadProfiler.LookupSearch, lookupStart);
+
+            // Same work as GetBuffer, without the search.
+            buffer.CopyFromDependantVirtualBuffers();
+            buffer.SynchronizeMemory(address, size);
+            Touch(buffer);
+
+            GpuThreadProfiler.StepBuffer(GpuThreadProfiler.LookupSync, lookupStart);
+"""
+)
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs", "GpuThreadProfiler.AddBuffer(GpuThreadProfiler.CapacityNodesVisited, nodesVisited);")
+assert_contains("src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs", "Buffer lookups, all bindings (ms per second): search=")
