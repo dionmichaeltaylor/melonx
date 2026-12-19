@@ -16613,3 +16613,96 @@ add_experimental_toggle(
 
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/Buffer.cs", "if (modifications == _virtualConsumedModificationCount)")
 assert_contains("src/Ryujinx.Graphics.Gpu/Memory/MultiRangeBuffer.cs", "System.Threading.Interlocked.Increment(ref GlobalModificationCount);")
+
+
+# Patch 132: Vertex Binding Cache (MELONX_VERTEX_BINDING_CACHE, default off). 3.0 GPU-thread work.
+# When a draw changes its vertex buffers, every bound vertex buffer is looked up again in the buffer list,
+# even though games usually move the binding inside the same buffer. With the toggle on, changed vertex
+# bindings reuse the buffer found last time for that slot while it still fully contains the new range and
+# the buffer list is unchanged, the same way Uniform Binding Cache does for uniforms (patch 129).
+# Synchronisation, virtual-buffer copies and LRU touches still run on every bind. With Vertex Path Profile
+# on, the profile line adds cache hits and misses, and bind-lookups shows the time saved.
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """        public const int VirtualCopySkipped = 25;
+        private const int CounterCount = 26;
+""",
+    """        public const int VirtualCopySkipped = 25;
+        public const int VertexCacheHits = 26;
+        public const int VertexCacheMisses = 27;
+        private const int CounterCount = 28;
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/GpuThreadProfiler.cs",
+    """vertex upload MiB={PerSecond(VertexUploadBytes) / 1048576:F1}; """,
+    """vertex upload MiB={PerSecond(VertexUploadBytes) / 1048576:F1}, vertex binding cache hits={PerSecond(VertexCacheHits):F0}, misses={PerSecond(VertexCacheMisses):F0}; """
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferBindingCache.cs",
+    """    /// <summary>
+    /// Experimental: reuse the containing buffer""",
+    """    /// <summary>
+    /// Experimental: reuse the containing buffer for changed vertex buffer bindings.
+    /// Controlled by MELONX_VERTEX_BINDING_CACHE (default off).
+    /// </summary>
+    static class VertexBindingCache
+    {
+        public static readonly bool Enabled = ReadEnabled();
+
+        private static bool ReadEnabled()
+        {
+            bool enabled = Environment.GetEnvironmentVariable("MELONX_VERTEX_BINDING_CACHE") == "1";
+
+            Logger.Notice.Print(LogClass.Gpu, $"DIAGNOSTICS: vertex binding cache={enabled}.");
+
+            return enabled;
+        }
+    }
+
+    /// <summary>
+    /// Experimental: reuse the containing buffer"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """        public BufferRange GetBufferRangeCached(MultiRange range, BufferStage stage, ref BufferBindingCacheEntry entry)
+        {""",
+    """        public BufferRange GetBufferRangeCached(MultiRange range, BufferStage stage, ref BufferBindingCacheEntry entry, bool vertex = false)
+        {"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """                GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformCacheMisses);
+""",
+    """                GpuThreadProfiler.CountBuffer(vertex ? GpuThreadProfiler.VertexCacheMisses : GpuThreadProfiler.UniformCacheMisses);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs",
+    """                GpuThreadProfiler.CountBuffer(GpuThreadProfiler.UniformCacheHits);
+""",
+    """                GpuThreadProfiler.CountBuffer(vertex ? GpuThreadProfiler.VertexCacheHits : GpuThreadProfiler.UniformCacheHits);
+"""
+)
+replace_once(
+    "src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs",
+    """                    BufferRange buffer = bufferCache.GetBufferRange(vb.Range, BufferStage.VertexBuffer);
+
+                    vertexBuffers[index] = new VertexBufferDescriptor(buffer, vb.Stride, vb.Divisor);
+""",
+    """                    BufferRange buffer = VertexBindingCache.Enabled
+                        ? bufferCache.GetBufferRangeCached(vb.Range, BufferStage.VertexBuffer, ref _vertexSyncCache[index], vertex: true)
+                        : bufferCache.GetBufferRange(vb.Range, BufferStage.VertexBuffer);
+
+                    vertexBuffers[index] = new VertexBufferDescriptor(buffer, vb.Stride, vb.Divisor);
+"""
+)
+add_experimental_toggle(
+    "MELONX_VERTEX_BINDING_CACHE",
+    "experimentalVertexBindingCache",
+    "Vertex Binding Cache",
+    "cube.transparent",
+    "Experimental, 3.0 GPU-thread work: when a draw changes its vertex buffers, reuses the buffer found last time instead of searching the buffer list again, like Uniform Binding Cache does for uniforms. Turn on Buffer Path Profile to see cache hits. Applies the next time a game starts.",
+)
+
+assert_contains("src/Ryujinx.Graphics.Gpu/Memory/BufferManager.cs", "ref _vertexSyncCache[index], vertex: true)")
