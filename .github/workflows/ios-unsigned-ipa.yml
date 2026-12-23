@@ -5,10 +5,11 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - m2-experimental-2.7
+      - perf/m2-sustained-2.7
     paths:
       - ".github/workflows/ios-unsigned-ipa.yml"
       - "scripts/patch_melonx_2_7_diagnostics.py"
+      - "scripts/m2_performance.py"
 
 permissions:
   contents: read
@@ -53,7 +54,11 @@ jobs:
           actual="$(git -C source rev-parse HEAD)"
           test "$actual" = "$SOURCE_COMMIT"
           python3 -m py_compile scripts/patch_melonx_2_7_diagnostics.py
-          python3 scripts/patch_melonx_2_7_diagnostics.py
+          python3 -m py_compile scripts/m2_performance.py scripts/m2_benchmark.py
+          python3 scripts/m2_performance.py
+          grep -q 'M2 initial scale' source/src/Ryujinx.Graphics.Gpu/AdaptiveResolution.cs
+          grep -q 'M2Reuse' source/src/Ryujinx.Graphics.Gpu/Memory/BufferCache.cs
+          grep -q 'M2Queue' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'MinimumWorkerCacheBudget = 64L \* 1024 \* 1024;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'RecycleBudgetMultiplierNumerator = 5;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
           grep -q 'RecycleBudgetMultiplierDenominator = 2;' source/src/Ryujinx.Graphics.Vulkan/PipelineCacheManager.cs
