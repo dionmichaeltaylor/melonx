@@ -6,9 +6,13 @@ on:
   push:
     branches:
       - m2-experimental-2.7
+      - codex/console-home-m2
     paths:
       - ".github/workflows/ios-unsigned-ipa.yml"
       - "scripts/patch_melonx_2_7_diagnostics.py"
+      - "scripts/patch_melonx_console_home.py"
+      - "scripts/test_melonx_console_home_patch.py"
+      - "scripts/console_home/**"
 
 permissions:
   contents: read
@@ -195,6 +199,8 @@ jobs:
           grep -q 'MARKETING_VERSION = 2.7;' "$XCODE_PROJECT/project.pbxproj"
           grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.stossy11.MeloNX.Experimental;' "$XCODE_PROJECT/project.pbxproj"
           grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.stossy11.MeloNX.Experimental.RamDonor;' "$XCODE_PROJECT/project.pbxproj"
+          python3 scripts/test_melonx_console_home_patch.py
+          python3 scripts/patch_melonx_console_home.py --source source
           echo "Pinned source: $actual"
           echo "Version: MeloNX 2.7"
           echo "Experimental bundle IDs: com.stossy11.MeloNX.Experimental and its RamDonor extension."
