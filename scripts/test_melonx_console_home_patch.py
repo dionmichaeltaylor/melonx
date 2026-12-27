@@ -61,6 +61,13 @@ class PatchContractTests(unittest.TestCase):
         self.assertIn("fadeDuration: fadeLength", audio)
         self.assertIn("guard root.resolvingSymlinksInPath().path == root.path", transformer)
 
+    def test_ios15_button_font_compatibility(self):
+        home = (patch.HERE / "console_home" / "ConsoleHomeView.swift").read_text()
+        # View.fontWeight is iOS 16+, unlike View.font and Font.weight.
+        self.assertNotIn(".fontWeight(.semibold)", home)
+        self.assertIn('Button("Skip", action: skip)\n                                .font(.body.weight(.semibold))', home)
+        self.assertIn('Button("Done") { dismiss() }.font(.body.weight(.semibold))', home)
+
     def test_library_managers_present(self):
         home = (patch.HERE / "console_home" / "ConsoleHomeView.swift").read_text()
         for action in ("GameInfoSheet", "PerGameSettingsView", "ControllerView", "UpdateManagerSheet",

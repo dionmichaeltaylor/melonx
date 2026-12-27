@@ -1048,7 +1048,7 @@ private struct ConsoleCartridgeLaunchView: View {
                         HStack(spacing: 22) {
                             Button("Cancel", action: cancel)
                             Button("Skip", action: skip)
-                                .fontWeight(.semibold)
+                                .font(.body.weight(.semibold))
                         }
                         .buttonStyle(.bordered)
                         .tint(ConsolePalette.highlight)
@@ -1266,7 +1266,7 @@ private struct ConsoleUtilitySheet: View {
                     HStack {
                         Text("Console Settings").font(.headline)
                         Spacer()
-                        Button("Done") { dismiss() }.fontWeight(.semibold)
+                        Button("Done") { dismiss() }.font(.body.weight(.semibold))
                     }
                     .padding()
                     SettingsView()
