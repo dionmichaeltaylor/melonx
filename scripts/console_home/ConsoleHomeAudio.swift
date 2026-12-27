@@ -24,15 +24,49 @@ final class ConsoleHomeAudio {
     private var fadeGeneration = 0
     private var lastEnabled = false
     private var suspendedForGameplay = false
+    private var launchGeneration = 0
+    private var localAmbiencePlayer: AVAudioPlayer?
     private var previousSession: (category: AVAudioSession.Category, mode: AVAudioSession.Mode, options: AVAudioSession.CategoryOptions)?
 
-    func stopLaunchEffect() { effects.stop() }
+    private var volume: Float {
+        let value: Double = NativeSettingsManager.shared.setting(forKey: "consoleHomeAudioVolume", default: 0.7).value
+        return Float(max(0, min(1, value.isFinite ? value : 0.7)))
+    }
+
+    func stopLaunchEffect() {
+        launchGeneration += 1
+        effects.stop()
+        localAmbiencePlayer?.stop()
+        localAmbiencePlayer = nil
+    }
+
+    func playLaunch(for game: GameInfo) {
+        stopLaunchEffect()
+        guard enabled, !suspendedForGameplay, ensureRunning() else { return }
+        play(.launch)
+        guard let url = ConsoleLaunchAmbience.clipURL(for: game) else { return }
+        let generation = launchGeneration
+        // Keep disk I/O outside the UI launch animation. A cancelled/skipped launch never
+        // starts a delayed audio player, even if the file was being read.
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let bytes = try? ConsoleLaunchAmbience.readBounded(url) else { return }
+            DispatchQueue.main.async {
+                let audio = ConsoleHomeAudio.shared
+                guard audio.launchGeneration == generation, audio.enabled,
+                      !audio.suspendedForGameplay,
+                      let player = try? AVAudioPlayer(data: bytes) else { return }
+                player.volume = audio.volume * 0.55
+                audio.localAmbiencePlayer = player
+                player.play()
+            }
+        }
+    }
 
     /// Both iPad and TV hold ambience; pause the whole engine synchronously before emulation.
     func suspendForGameplay() {
         suspendedForGameplay = true
         fadeGeneration += 1
-        effects.stop()
+        stopLaunchEffect()
         pad.stop()
         engine.stop()
         restoreSession()
@@ -81,6 +115,9 @@ final class ConsoleHomeAudio {
     func refresh() {
         guard !suspendedForGameplay else { return }
         let now = enabled
+        engine.mainMixerNode.outputVolume = volume
+        localAmbiencePlayer?.volume = volume * 0.55
+        if !now { stopLaunchEffect() }
 
         if now != lastEnabled {
             lastEnabled = now
@@ -164,6 +201,7 @@ final class ConsoleHomeAudio {
             configured = true
         }
 
+        engine.mainMixerNode.outputVolume = volume
         if !engine.isRunning {
             // Players stopped with the engine; clear their state so they are scheduled again.
             effects.stop()
@@ -325,5 +363,61 @@ final class ConsoleHomeAudio {
         }
 
         return samples
+    }
+}
+
+
+/// Optional, explicitly selected local audio. The application stores its own private
+/// bounded copy; no network service, game extraction, or bundled copyrighted audio.
+enum ConsoleLaunchAmbience {
+    static let maximumBytes = 8 * 1024 * 1024
+
+    static func clipURL(for game: GameInfo) -> URL? {
+        let hex = Set("0123456789abcdefABCDEF".utf8)
+        guard game.titleId.utf8.count == 16,
+              game.titleId.utf8.allSatisfy({ hex.contains($0) }),
+              let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        return base.appendingPathComponent("ConsoleLaunchAmbience", isDirectory: true)
+            .appendingPathComponent(game.titleId.lowercased() + ".clip")
+    }
+
+    static func exists(for game: GameInfo) -> Bool {
+        guard let url = clipURL(for: game) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    static func readBounded(_ url: URL) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var bytes = Data()
+        while bytes.count <= maximumBytes {
+            let size = min(256 * 1024, maximumBytes + 1 - bytes.count)
+            guard let chunk = try handle.read(upToCount: size), !chunk.isEmpty else { break }
+            bytes.append(chunk)
+        }
+        guard !bytes.isEmpty, bytes.count <= maximumBytes else {
+            throw CocoaError(.fileReadTooLarge)
+        }
+        return bytes
+    }
+
+    static func importClip(_ source: URL, for game: GameInfo) throws {
+        guard let destination = clipURL(for: game) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        let bytes = try readBounded(source)
+        let player = try AVAudioPlayer(data: bytes)
+        guard player.duration.isFinite, player.duration > 0, player.duration <= 30 else {
+            throw NSError(domain: "ConsoleLaunchAmbience", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Choose an audio clip of 30 seconds or less (maximum 8 MB)."])
+        }
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try bytes.write(to: destination, options: .atomic)
+    }
+
+    static func remove(for game: GameInfo) throws {
+        guard let url = clipURL(for: game), FileManager.default.fileExists(atPath: url.path) else { return }
+        try FileManager.default.removeItem(at: url)
     }
 }

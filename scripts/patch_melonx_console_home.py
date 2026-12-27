@@ -164,6 +164,20 @@ def apply(source):
     section(path, '                Picker("Library View",',
             '                Picker("Library Sort",', "")
     repl(path, "a short arpeggio when a game starts", "an original cartridge click and airy launch sound")
+    # Add volume beside the existing sound control, not the in-game audio settings.
+    anchor = r'''                NativeToggleRow("Console Home Sounds", icon: "speaker.wave.2.circle",
+                                isOn: nativeSettingsManager.experimentalConsoleHomeSounds(true).projectedValue,
+                                info: "Original sounds for the home screen: a soft tick when the selection moves, chimes to open and go back, an original cartridge click and airy launch sound, and a quiet ambient pad while the home screen is showing. All sounds are made in code. They stop before a game starts and play through the TV over HDMI. On by default. Takes effect immediately.")'''
+    repl(path, anchor, anchor + r'''
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Console Home Volume")
+                    Slider(value: nativeSettingsManager.setting(forKey: "consoleHomeAudioVolume", default: 0.7).projectedValue, in: 0...1)
+                        .accessibilityLabel("Console Home Volume")
+                    Text("Optional launch ambience can be imported from Game Options. Use a local clip you have permission to use (up to 30 seconds, 8 MB).")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+''')
     repl(path, "Resume, Exit to Library", "Resume, Exit to Home")
     repl(SWIFT + "UI/Emulation/Config/InGameConfigView.swift", '"Exit to Library"', '"Exit to Home"')
 

@@ -103,7 +103,7 @@ final class ConsoleHomeBridge: ObservableObject {
         let request = ConsoleLaunchRequest(game: game, reducedMotion: reducedMotion)
         launchController = controller
         launchRequest = request
-        ConsoleHomeAudio.shared.play(.launch)
+        ConsoleHomeAudio.shared.playLaunch(for: game)
         let work = DispatchWorkItem { [weak self] in
             guard self?.launchRequest?.id == request.id else { return }
             self?.finishLaunch()
@@ -1175,6 +1175,7 @@ private struct ConsoleUtilitySheet: View {
     @State private var pendingDelete: GameInfo?
     @State private var failure: String?
     @State private var importerActive = false
+    @State private var ambienceRevision = 0
 
     private struct Row {
         let title: String
@@ -1196,6 +1197,7 @@ private struct ConsoleUtilitySheet: View {
 
     private var rows: [Row] {
         if let game {
+            _ = ambienceRevision
             var result = [
                 Row(title: "Play Now", symbol: "play.fill", action: {
                     bridge.beginLaunch(game, controller: ryujinxController, reducedMotion: reduceMotion)
@@ -1205,7 +1207,13 @@ private struct ConsoleUtilitySheet: View {
                 Row(title: "Controller Layout", symbol: "formfitting.gamecontroller", action: { controllerEditor = game }),
                 Row(title: "Update Manager", symbol: "arrow.up.circle", action: { activeSheet = .update(game: game) }),
                 Row(title: "DLC Manager", symbol: "plus.circle", action: { activeSheet = .dlc(game: game) }),
-                Row(title: "Mod Manager", symbol: "folder.circle", action: { activeSheet = .mods(game: game) })
+                Row(title: "Mod Manager", symbol: "folder.circle", action: { activeSheet = .mods(game: game) }),
+                Row(title: "Import Local Launch Ambience", symbol: "waveform.badge.plus", action: { pickAmbience(game) }),
+                Row(title: "Remove Local Launch Ambience", symbol: "waveform.badge.minus",
+                    disabled: !ConsoleLaunchAmbience.exists(for: game), action: {
+                        do { try ConsoleLaunchAmbience.remove(for: game); ambienceRevision += 1 }
+                        catch { failure = error.localizedDescription }
+                    })
             ]
             result += SaveDataType.allCases.map { type in
                 Row(title: "Open \(type.name) Save Directory", symbol: type.symbol,
@@ -1353,7 +1361,7 @@ private struct ConsoleUtilitySheet: View {
         } message: {
             Text("Only the selected game file is removed. Save data is not deleted.")
         }
-        .alert("Could not delete game", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+        .alert("Operation failed", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") { failure = nil }
         } message: { Text(failure ?? "") }
         .onChange(of: activeSheet) { _ in updateNested() }
@@ -1391,6 +1399,23 @@ private struct ConsoleUtilitySheet: View {
                 if case .stopped = ryujinxController.isRunning {
                     ConsoleHomeAudio.shared.resumeFromGameplay()
                 }
+            }
+        }
+    }
+
+    private func pickAmbience(_ game: GameInfo) {
+        guard !importerActive else { return }
+        importerActive = true
+        updateNested()
+        FileImporterManager.shared.importFiles(types: [.audio]) { result in
+            importerActive = false
+            updateNested()
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            do {
+                try ConsoleLaunchAmbience.importClip(url, for: game)
+                ambienceRevision += 1
+            } catch {
+                failure = error.localizedDescription
             }
         }
     }

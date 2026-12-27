@@ -45,6 +45,10 @@ class PatchContractTests(unittest.TestCase):
         self.assertIn("Deterministic filtered noise", audio)
         self.assertIn("suspendForGameplay()", audio)
         self.assertNotIn("URLSession", audio)
+        self.assertIn("maximumBytes = 8 * 1024 * 1024", audio)
+        self.assertIn("player.duration <= 30", audio)
+        self.assertIn("bytes.write(to: destination, options: .atomic)", audio)
+        self.assertIn("launchGeneration == generation", audio)
         self.assertIn("session.setCategory(.ambient", audio)
 
     def test_library_managers_present(self):
