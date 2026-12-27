@@ -108,8 +108,14 @@ def apply(source):
         }
 
         let fileManager = FileManager.default
-        let root = URL.documentsDirectory.appendingPathComponent("games", isDirectory: true)
-            .standardizedFileURL.resolvingSymlinksInPath()
+        // Resolve the container itself first (iOS may expose /var as /private/var),
+        // but never follow a redirected games directory.
+        let documents = URL.documentsDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        let root = documents.appendingPathComponent("games", isDirectory: true).standardizedFileURL
+        guard root.resolvingSymlinksInPath().path == root.path else {
+            AppAlerts.showSyncAlert(title: "Shader Cache", message: "The games directory is redirected. Cache cleanup was cancelled.")
+            return
+        }
         let targets = game.map { [$0] } ?? loadGamesArray()
         var seen = Set<String>()
         var removed = 0
@@ -207,6 +213,7 @@ def validate(edits):
         assert item in home, item
     assert ".appendingPathComponent(\"shader\", isDirectory: true)" in controller
     assert "removeItem(at: shader)" in controller
+    assert "guard root.resolvingSymlinksInPath().path == root.path" in controller
     assert "removeItem(at: .cacheFolderURL" not in controller
     assert "guard case .stopped = isRunning, !emulationThreadActive" in controller
     assert 'default: "on"' in controller and 'case "auto":' in controller and 'case "off":' in controller

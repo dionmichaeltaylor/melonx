@@ -103,13 +103,14 @@ final class ConsoleHomeBridge: ObservableObject {
         let request = ConsoleLaunchRequest(game: game, reducedMotion: reducedMotion)
         launchController = controller
         launchRequest = request
-        ConsoleHomeAudio.shared.playLaunch(for: game)
+        let duration = reducedMotion ? 0.25 : 1.10
+        ConsoleHomeAudio.shared.playLaunch(for: game, duration: duration)
         let work = DispatchWorkItem { [weak self] in
             guard self?.launchRequest?.id == request.id else { return }
             self?.finishLaunch()
         }
         pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (reducedMotion ? 0.25 : 1.10), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     func cancelLaunch() {
@@ -1343,9 +1344,8 @@ private struct ConsoleUtilitySheet: View {
         }
         .confirmationDialog("Delete \(pendingDelete?.titleName ?? "game")?",
                             isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
-                            titleVisibility: .visible) {
+                            titleVisibility: .visible, presenting: pendingDelete) { game in
             Button("Delete game file", role: .destructive) {
-                guard let game = pendingDelete else { return }
                 pendingDelete = nil
                 do {
                     let values = try game.fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
@@ -1358,7 +1358,7 @@ private struct ConsoleUtilitySheet: View {
                 } catch { failure = error.localizedDescription }
             }
             Button("Cancel", role: .cancel) { pendingDelete = nil }
-        } message: {
+        } message: { _ in
             Text("Only the selected game file is removed. Save data is not deleted.")
         }
         .alert("Operation failed", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {

@@ -25,6 +25,7 @@ final class ConsoleHomeAudio {
     private var lastEnabled = false
     private var suspendedForGameplay = false
     private var launchGeneration = 0
+    private var launchFading = false
     private var localAmbiencePlayer: AVAudioPlayer?
     private var previousSession: (category: AVAudioSession.Category, mode: AVAudioSession.Mode, options: AVAudioSession.CategoryOptions)?
 
@@ -35,17 +36,24 @@ final class ConsoleHomeAudio {
 
     func stopLaunchEffect() {
         launchGeneration += 1
+        launchFading = false
         effects.stop()
         localAmbiencePlayer?.stop()
         localAmbiencePlayer = nil
     }
 
-    func playLaunch(for game: GameInfo) {
+    func playLaunch(for game: GameInfo, duration: TimeInterval) {
         stopLaunchEffect()
         guard enabled, !suspendedForGameplay, ensureRunning() else { return }
         play(.launch)
         guard let url = ConsoleLaunchAmbience.clipURL(for: game) else { return }
         let generation = launchGeneration
+        let fadeLength = min(0.15, duration * 0.5)
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, duration - fadeLength)) { [weak self] in
+            guard let self, self.launchGeneration == generation else { return }
+            self.launchFading = true
+            self.localAmbiencePlayer?.setVolume(0, fadeDuration: fadeLength)
+        }
         // Keep disk I/O outside the UI launch animation. A cancelled/skipped launch never
         // starts a delayed audio player, even if the file was being read.
         DispatchQueue.global(qos: .userInitiated).async {
@@ -53,7 +61,7 @@ final class ConsoleHomeAudio {
             DispatchQueue.main.async {
                 let audio = ConsoleHomeAudio.shared
                 guard audio.launchGeneration == generation, audio.enabled,
-                      !audio.suspendedForGameplay,
+                      !audio.suspendedForGameplay, !audio.launchFading,
                       let player = try? AVAudioPlayer(data: bytes) else { return }
                 player.volume = audio.volume * 0.55
                 audio.localAmbiencePlayer = player
@@ -116,7 +124,7 @@ final class ConsoleHomeAudio {
         guard !suspendedForGameplay else { return }
         let now = enabled
         engine.mainMixerNode.outputVolume = volume
-        localAmbiencePlayer?.volume = volume * 0.55
+        if !launchFading { localAmbiencePlayer?.volume = volume * 0.55 }
         if !now { stopLaunchEffect() }
 
         if now != lastEnabled {

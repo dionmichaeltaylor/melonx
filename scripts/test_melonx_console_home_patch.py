@@ -51,6 +51,16 @@ class PatchContractTests(unittest.TestCase):
         self.assertIn("launchGeneration == generation", audio)
         self.assertIn("session.setCategory(.ambient", audio)
 
+    def test_confirmation_cache_path_and_ambience_fade_guards(self):
+        home = (patch.HERE / "console_home" / "ConsoleHomeView.swift").read_text()
+        audio = (patch.HERE / "console_home" / "ConsoleHomeAudio.swift").read_text()
+        transformer = Path(patch.__file__).read_text()
+        self.assertIn("presenting: pendingDelete", home)
+        self.assertIn("playLaunch(for: game, duration: duration)", home)
+        self.assertIn("!audio.launchFading", audio)
+        self.assertIn("fadeDuration: fadeLength", audio)
+        self.assertIn("guard root.resolvingSymlinksInPath().path == root.path", transformer)
+
     def test_library_managers_present(self):
         home = (patch.HERE / "console_home" / "ConsoleHomeView.swift").read_text()
         for action in ("GameInfoSheet", "PerGameSettingsView", "ControllerView", "UpdateManagerSheet",
